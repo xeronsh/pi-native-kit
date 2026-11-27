@@ -24,7 +24,8 @@
       "./extensions/gemini-media.ts",
       "./extensions/native-web.ts",
       "./extensions/native-image.ts",
-      "./extensions/native-usage.ts"
+      "./extensions/native-usage.ts",
+      "./extensions/native-compact.ts"
     ]
   },
   "peerDependencies": {

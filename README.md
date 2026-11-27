@@ -1,6 +1,6 @@
 # pi-native-kit
 
-A lean, zero-dependency collection of **4 independent KISS extensions** for [Pi Coding Agent](https://github.com/earendil-works/pi).
+A lean, zero-dependency collection of **5 independent KISS extensions** for [Pi Coding Agent](https://github.com/earendil-works/pi).
 
 Each extension unlocks native capabilities of your existing Pi OAuth logins (**`google-ai-plan`** and **`openai-codex`**) — no Exa/Brave/Tavily API keys, no separate `OPENAI_API_KEY` or `GEMINI_API_KEY`, no browser-cookie scraping, and no bloated dependency trees.
 
@@ -19,10 +19,11 @@ Each extension unlocks native capabilities of your existing Pi OAuth logins (**`
 | [`native-web.ts`](#2-native-web--native-web-search--url-reading) | `web_search`, `fetch_url` | Live web search (Codex-first + Gemini) and server-side webpage/PDF reading (Gemini `url_context`) | `openai-codex` and/or `google-ai-plan` |
 | [`native-image.ts`](#3-native-image--native-image-generation--editing) | `generate_image` | Text-to-image and reference-image editing with PNG/JPEG/WebP & transparent alpha | `openai-codex` |
 | [`native-usage.ts`](#4-native-usage--unified-subscription-usage-monitor) | `/usage`, `check_usage`, footer status | Live Codex 5h/7d + Antigravity 5h/7d quota, session cache hit rate, and local Gemini 5h/24h/7d usage | `openai-codex` and/or `google-ai-plan` |
+| [`native-compact.ts`](#5-native-compact--fast-compaction-model-routing) | `session_before_compact` hook | Routes auto & `/compact` summarization to `google-ai-plan/gemini-4-hydrogen` (`high`) using Pi's native `compact()` engine | `google-ai-plan` |
 
 ## Install
 
-Install all 4 extensions in one command:
+Install all 5 extensions in one command:
 
 ```bash
 pi install git:github.com/xeronsh/pi-native-kit
@@ -195,6 +196,14 @@ One-command visibility into Codex, Antigravity / Google AI Ultra, and current se
 
 ---
 
+### 5. `native-compact` — Fast Compaction Model Routing
+
+**File:** `extensions/native-compact.ts` · **Hook:** `session_before_compact`
+
+Routes both automatic and manual `/compact` summarization to `google-ai-plan/gemini-4-hydrogen` with `thinkingLevel: "high"` by calling Pi's own exported `compact()` engine — preserving Pi's exact structured summary prompt, split-turn handling, and `<read-files>` / `<modified-files>` tracking while saving main-model quota and running faster. Falls back cleanly to Pi's default compaction if unavailable.
+
+---
+
 ## Configuration
 
 All extensions work with zero config. Optional environment variables:
@@ -209,6 +218,8 @@ All extensions work with zero config. Optional environment variables:
 | `PI_ANTIGRAVITY_EMAIL` | auto (Ultra first) | `native-usage` | Pin a specific local Antigravity account email when multiple exist |
 | `PI_GEMINI_MEDIA_ALLOW_SYMLINKS` | `0` (disallowed) | `gemini-media` | Set to `1` to allow symlink media paths |
 | `PI_NATIVE_IMAGE_ALLOW_SYMLINKS` | `0` (disallowed) | `native-image` | Set to `1` to allow symlink reference image paths |
+| `PI_NATIVE_COMPACT_MODEL` | `google-ai-plan/gemini-4-hydrogen` | `native-compact` | Compaction model (`provider/modelId`, or `off` to disable) |
+| `PI_NATIVE_COMPACT_THINKING` | `high` | `native-compact` | Thinking level for compaction summaries (`off`..`max`) |
 
 ## Requirements
 
