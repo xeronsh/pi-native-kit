@@ -164,28 +164,31 @@ Generates and edits images directly through your `openai-codex` subscription (`c
 
 **File:** `extensions/native-usage.ts` · **Command:** `/usage` · **Tool:** `check_usage`
 
-One-command visibility into both of your Pi subscriptions:
+One-command visibility into Codex, Antigravity / Google AI Ultra, and current session cache efficiency:
 
-- **OpenAI Codex (`openai-codex`)**: Queries live quota from `https://chatgpt.com/backend-api/wham/usage`, displaying plan type, **5h** and **7d** remaining percentages with progress bars, relative & local reset times, model-specific extra windows, and remaining reset credits. Also renders a compact footer status (`Codex 5h 77% · 7d 82%`, cached 60s, non-blocking).
-- **Google AI Plan / Gemini (`google-ai-plan`)**: Google's `generative-language.peruserquota` OAuth scope does not expose a remote remaining-percentage API. Instead of guessing, `native-usage` scans local Pi session logs (`~/.pi/agent/sessions/`) for accurate **5h / 24h / 7d** request counts and token breakdowns (input, cache read, output, per-model top list) and records any live `HTTP 429` `retry-after` windows via `after_provider_response`.
+- **Session Cache**: Aggregates prompt cache reuse across the entire active session branch (`cacheRead / (input + cacheRead + cacheWrite)`, turn count, and `cache_warm` count) and updates live on every assistant turn.
+- **OpenAI Codex (`openai-codex`)**: Queries live quota from `https://chatgpt.com/backend-api/wham/usage`, displaying plan type, **5h** and **7d** remaining percentages with progress bars, reset countdowns, and reset credits.
+- **Antigravity / Google AI Ultra**: Automatically discovers the freshest local Antigravity OAuth token (T3 Code `antigravity-acp`, `~/.gemini/antigravity-cli`, `~/.gemini/jetski-standalone-oauth-token`, or `PI_ANTIGRAVITY_TOKEN_FILE`) and queries live Gemini & Claude quota pools from `daily-cloudcode-pa.googleapis.com`, alongside local Pi `google-ai-plan` 5h/24h/7d usage & cache hit rates.
+- **Compact Footer Status**: Displays `Codex 5h 77% · 7d 82% | AGY Gem 92% · Cl 100% | Cache 95.4%` in the footer (60s quota cache, instant per-turn session cache refresh).
 
 #### Usage
-- Run `/usage`, `/usage codex`, or `/usage gemini` in Pi (consumes **0 LLM tokens**).
-- Or ask the model naturally (e.g. *"check my codex and gemini usage"*), which calls `check_usage`.
+- Run `/usage`, `/usage codex`, `/usage gemini`, or `/usage agy` in Pi (consumes **0 LLM tokens**).
+- Or ask the model naturally (e.g. *"check my usage"*), which calls `check_usage`.
 
 #### Example output
 ```text
+## Session Cache
+- Hit rate: ██████████░░ 79.2% (read 12.37M / prompt 15.62M · 97 turns)
+
 ## OpenAI Codex (plan: plus)
-- 5h  █████████░░░ 77% left (used 23%) · resets in 2h15m (11/28 02:15)
+- 5h  █████████░░░ 77% left (used 23%) · resets in 1h48m (11/28 02:15)
 - 7d  ██████████░░ 82% left (used 18%) · resets in 6d10h (12/04 10:58)
 - Info: resets available: 3
 
-## Google AI Plan / Gemini (logged in)
-- Remote quota API: unavailable for `peruserquota` OAuth scope (Google does not expose remaining % via API); showing local Pi usage:
-- 5h : 94 reqs · 14.46M total (in 2.93M, cache 11.40M, out 129.7K)
-- 24h: 94 reqs · 14.46M total (in 2.93M, cache 11.40M, out 129.7K)
-- 7d : 94 reqs · 14.46M total (in 2.93M, cache 11.40M, out 129.7K)
-- 7d by model: gemini-4-neon: 94 reqs (14.46M)
+## Antigravity / Google AI Plan (Google AI Ultra)
+- Gemini ███████████░ 92% left (used 8%) · resets in 1h32m (11/28 02:03)
+- Claude ████████████ 100% left (used 0%) · resets in 5h01m (11/28 05:34)
+- Pi 5h : 142 reqs · 19.86M total (in 3.85M, cache 15.83M, out 176.9K · cache 80.4%)
 ```
 
 ---
@@ -199,6 +202,7 @@ All extensions work with zero config. Optional environment variables:
 | `PI_GEMINI_MEDIA_MAX_MB` | `20` (hard cap `64`) | `gemini-media` | Max raw file size per inline attachment (MiB) |
 | `PI_GEMINI_MEDIA_REQUEST_MAX_MB` | `48` (Interactions) / `18` (Gemini API & Vertex) | `gemini-media` | Aggregate base64 inline media budget per request (MiB) |
 | `PI_NATIVE_IMAGE_DIR` | `<tmpdir>/pi-native-image` | `native-image` | Default output directory when `outputPath` is omitted |
+| `PI_ANTIGRAVITY_TOKEN_FILE` | auto-discovered | `native-usage` | Optional path to an Antigravity OAuth token JSON file |
 
 ## Requirements
 
