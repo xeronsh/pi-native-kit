@@ -169,7 +169,7 @@ One-command visibility into Codex, Antigravity / Google AI Ultra, and current se
 
 - **Session Cache**: Aggregates prompt cache reuse across the entire active session branch (`cacheRead / (input + cacheRead + cacheWrite)`, turn count, and `cache_warm` count) and updates live on every assistant turn.
 - **OpenAI Codex (`openai-codex`)**: Queries live quota from `https://chatgpt.com/backend-api/wham/usage`, displaying plan type, **5h** and **7d** remaining percentages with progress bars, reset countdowns, and reset credits.
-- **Antigravity / Google AI Ultra**: Automatically discovers the freshest local Antigravity OAuth token (T3 Code `antigravity-acp`, `~/.gemini/antigravity-cli`, `~/.gemini/jetski-standalone-oauth-token`, or `PI_ANTIGRAVITY_TOKEN_FILE`) and queries live Gemini & Claude quota pools from `daily-cloudcode-pa.googleapis.com`, alongside local Pi `google-ai-plan` 5h/24h/7d usage & cache hit rates.
+- **Antigravity / Google AI Ultra**: Reads your native `agy` OS keyring token (`secret-tool` on Linux / Keychain on macOS, with automatic zero-quota refresh via `agy models` on expiry — no T3 Code dependency) or local token files (`PI_ANTIGRAVITY_TOKEN_FILE`, `~/.gemini/antigravity-cli`, T3 Code fallback), and queries live Gemini & Claude 5h + Weekly quota pools from `daily-cloudcode-pa.googleapis.com`.
 - **Compact Footer Status**: Displays `Codex 5h 72%·7d 81% | AGY Gem 5h 91%·7d 84% · Cl 5h 100%·7d 100% | Cache 79.2%` in the footer (60s quota cache, instant per-turn session cache refresh).
 
 #### Usage

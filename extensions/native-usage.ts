@@ -1,5 +1,7 @@
+import { execFile } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
 import { open, readdir, stat } from "node:fs/promises";
+import { promisify } from "node:util";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
@@ -113,6 +115,8 @@ const MAX_TOKEN_FILE_BYTES = 64 * 1024;
 const MAX_SESSION_FILE_BYTES = 32 * 1024 * 1024;
 const MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_PARSED_FILE_CACHE = 300;
+const AGY_REFRESH_COOLDOWN_MS = 5 * 60_000;
+const execFileAsync = promisify(execFile);
 
 function extractAccountIdFromJwt(token: string | undefined): string | undefined {
 	if (!token) return undefined;
@@ -318,12 +322,54 @@ function computeSessionCacheStats(ctx: ExtensionContext): SessionCacheStats {
 }
 
 interface TokenCandidate {
-	path: string;
+	path?: string;
+	rawText?: string;
 	source: string;
 	mtimeMs: number;
 }
 
-async function discoverAntigravityTokenFiles(): Promise<TokenCandidate[]> {
+async function readAntigravityKeyringRaw(signal?: AbortSignal): Promise<string | null> {
+	if (signal?.aborted) return null;
+	try {
+		if (process.platform === "linux") {
+			const { stdout } = await execFileAsync("secret-tool", ["lookup", "service", "gemini", "username", "antigravity"], {
+				timeout: 3_000,
+				maxBuffer: MAX_TOKEN_FILE_BYTES,
+				signal,
+			});
+			const trimmed = stdout.trim();
+			return trimmed.length > 0 ? trimmed : null;
+		}
+		if (process.platform === "darwin") {
+			const { stdout } = await execFileAsync(
+				"security",
+				["find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"],
+				{ timeout: 3_000, maxBuffer: MAX_TOKEN_FILE_BYTES, signal },
+			);
+			const trimmed = stdout.trim();
+			return trimmed.length > 0 ? trimmed : null;
+		}
+	} catch {
+		// Keyring unavailable or entry missing
+	}
+	return null;
+}
+
+async function refreshAgyCliKeyring(signal?: AbortSignal): Promise<boolean> {
+	if (signal?.aborted) return false;
+	try {
+		await execFileAsync("agy", ["models"], {
+			timeout: 12_000,
+			maxBuffer: 256 * 1024,
+			signal,
+		});
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function discoverAntigravityCandidates(signal?: AbortSignal): Promise<TokenCandidate[]> {
 	const home = homedir();
 	const found: TokenCandidate[] = [];
 
@@ -339,6 +385,14 @@ async function discoverAntigravityTokenFiles(): Promise<TokenCandidate[]> {
 	const envPath = process.env.PI_ANTIGRAVITY_TOKEN_FILE?.trim();
 	if (envPath) await tryAdd(envPath, "env");
 
+	const keyringRaw = await readAntigravityKeyringRaw(signal);
+	if (keyringRaw) {
+		found.push({ rawText: keyringRaw, source: "keyring", mtimeMs: Date.now() + 1_000 });
+	}
+
+	await tryAdd(join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"), "agy-cli");
+	await tryAdd(join(home, ".gemini", "jetski-standalone-oauth-token"), "jetski");
+
 	const t3Root = join(home, ".t3", "userdata", "providers", "antigravity");
 	try {
 		const dirs = await readdir(t3Root, { withFileTypes: true });
@@ -350,14 +404,17 @@ async function discoverAntigravityTokenFiles(): Promise<TokenCandidate[]> {
 		// T3 Code not installed or no Antigravity provider
 	}
 
-	await tryAdd(join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"), "agy-cli");
-	await tryAdd(join(home, ".gemini", "jetski-standalone-oauth-token"), "jetski");
-
-	found.sort((a, b) => b.mtimeMs - a.mtimeMs);
+	if (!envPath) {
+		found.sort((a, b) => {
+			if (a.source === "keyring" && b.source !== "keyring") return -1;
+			if (b.source === "keyring" && a.source !== "keyring") return 1;
+			return b.mtimeMs - a.mtimeMs;
+		});
+	}
 	return found;
 }
 
-function extractAntigravityToken(raw: Record<string, unknown>): { access?: string } {
+function extractAntigravityToken(raw: Record<string, unknown>): { access?: string; expiryMs?: number; email?: string } {
 	const nested = raw.token && typeof raw.token === "object" ? (raw.token as Record<string, unknown>) : raw;
 	const access =
 		typeof nested.access_token === "string"
@@ -367,7 +424,16 @@ function extractAntigravityToken(raw: Record<string, unknown>): { access?: strin
 				: typeof raw.token === "string"
 					? raw.token
 					: undefined;
-	return { access };
+	const rawExp = nested.expiry ?? nested.expiry_date ?? raw.expiry;
+	let expiryMs: number | undefined;
+	if (typeof rawExp === "number" && Number.isFinite(rawExp)) {
+		expiryMs = rawExp > 1e12 ? rawExp : rawExp * 1000;
+	} else if (typeof rawExp === "string") {
+		const parsed = Date.parse(rawExp);
+		if (Number.isFinite(parsed)) expiryMs = parsed;
+	}
+	const email = typeof raw.id_token_email === "string" ? raw.id_token_email.trim().toLowerCase() : undefined;
+	return { access, expiryMs, email };
 }
 
 function classifyAntigravityPool(modelId: string): { key: string; label: string; shortLabel: string } | null {
@@ -560,6 +626,7 @@ export default function (pi: ExtensionAPI) {
 	let agyCache: { cacheKey: string; at: number; data: AntigravityUsageData } | null = null;
 	let agyTierCache: { cacheKey: string; at: number; tier: string; project?: string } | null = null;
 	let agyInFlight: Promise<{ ok: true; data: AntigravityUsageData } | { ok: false; error: string }> | null = null;
+	let lastAgyCliRefreshAt = 0;
 	let lastGeminiRateLimit: { at: number; retryAfterSec?: number; status: number } | null = null;
 	const parsedFileCache = new Map<string, CachedJsonlFile>();
 
@@ -645,25 +712,16 @@ export default function (pi: ExtensionAPI) {
 		force = false,
 		signal?: AbortSignal,
 	): Promise<{ ok: true; data: AntigravityUsageData } | { ok: false; error: string }> {
-		const candidates = await discoverAntigravityTokenFiles();
-		if (candidates.length === 0) {
-			agyCache = null;
-			return {
-				ok: false,
-				error: "No local Antigravity OAuth token found (sign in via Antigravity CLI / T3 Code, or set PI_ANTIGRAVITY_TOKEN_FILE).",
-			};
-		}
-
+		const sharedSignal = combineDeadlineSignal(signal, REPORT_DEADLINE_MS);
 		const envEmail = process.env.PI_ANTIGRAVITY_EMAIL?.trim().toLowerCase();
 		const envPin = Boolean(process.env.PI_ANTIGRAVITY_TOKEN_FILE?.trim());
-		const batchKey = candidates.slice(0, 4).map((c) => `${c.path}:${c.mtimeMs}`).join("|");
-		if (!force && agyCache && agyCache.cacheKey === batchKey && Date.now() - agyCache.at < STATUS_CACHE_MS) {
+
+		if (!force && agyCache && Date.now() - agyCache.at < STATUS_CACHE_MS) {
 			return { ok: true, data: agyCache.data };
 		}
 		if (!force && agyInFlight) return agyInFlight;
 
 		const reqGen = generation;
-		const sharedSignal = combineDeadlineSignal(signal, REPORT_DEADLINE_MS);
 		const tierRank = (tier: string): number => {
 			const t = tier.toLowerCase();
 			if (t.includes("ultra")) return 3;
@@ -673,30 +731,64 @@ export default function (pi: ExtensionAPI) {
 		};
 
 		const run = (async (): Promise<{ ok: true; data: AntigravityUsageData } | { ok: false; error: string }> => {
+			let candidates = await discoverAntigravityCandidates(sharedSignal);
+			if (candidates.length === 0) {
+				agyCache = null;
+				return {
+					ok: false,
+					error: "No local Antigravity OAuth token found (sign in via agy CLI, or set PI_ANTIGRAVITY_TOKEN_FILE).",
+				};
+			}
+
+			// Proactively refresh via `agy models` (0 quota cost) if keyring token is expired/near-expiry.
+			const keyringCand = candidates.find((c) => c.source === "keyring");
+			if (keyringCand?.rawText && Date.now() - lastAgyCliRefreshAt >= AGY_REFRESH_COOLDOWN_MS) {
+				try {
+					const parsed = JSON.parse(keyringCand.rawText) as Record<string, unknown>;
+					const { expiryMs } = extractAntigravityToken(parsed);
+					if (expiryMs !== undefined && expiryMs <= Date.now() + 60_000) {
+						lastAgyCliRefreshAt = Date.now();
+						if (await refreshAgyCliKeyring(sharedSignal)) {
+							const refreshedRaw = await readAntigravityKeyringRaw(sharedSignal);
+							if (refreshedRaw) {
+								keyringCand.rawText = refreshedRaw;
+								keyringCand.mtimeMs = Date.now() + 1_000;
+							}
+						}
+					}
+				} catch {
+					// Ignore parse errors
+				}
+			}
+
 			let lastError = "No valid Antigravity OAuth token available.";
 			let bestResult: { rank: number; data: AntigravityUsageData } | null = null;
+			let retriedAfterCliRefresh = false;
+
 			try {
-				for (const cand of candidates.slice(0, 4)) {
+				const queue = candidates.slice(0, 4);
+				for (let idx = 0; idx < queue.length; idx++) {
+					const cand = queue[idx];
 					if (sharedSignal.aborted) {
 						return { ok: false, error: "Request cancelled or timed out." };
 					}
 
-					const rawText = await readBoundedFileText(cand.path, MAX_TOKEN_FILE_BYTES);
+					const rawText = cand.rawText ?? (cand.path ? await readBoundedFileText(cand.path, MAX_TOKEN_FILE_BYTES) : null);
 					if (!rawText) continue;
 
 					let access: string | undefined;
 					let candEmail: string | undefined;
+					let expiryMs: number | undefined;
 					try {
 						const parsed = JSON.parse(rawText) as Record<string, unknown>;
-						({ access } = extractAntigravityToken(parsed));
-						candEmail = typeof parsed.id_token_email === "string" ? parsed.id_token_email.trim().toLowerCase() : undefined;
+						({ access, email: candEmail, expiryMs } = extractAntigravityToken(parsed));
 					} catch {
 						continue;
 					}
 					if (!access) continue;
 					if (envEmail && candEmail !== envEmail) continue;
 
-					const candKey = `${cand.path}:${cand.mtimeMs}`;
+					const candKey = `${cand.path ?? cand.source}:${expiryMs ?? cand.mtimeMs}`;
 					const headers = {
 						Authorization: `Bearer ${access}`,
 						"Content-Type": "application/json",
@@ -889,10 +981,26 @@ export default function (pi: ExtensionAPI) {
 						}
 						lastError = err instanceof Error ? err.message : "Antigravity quota request failed";
 					}
+					if (
+						!bestResult &&
+						!retriedAfterCliRefresh &&
+						idx === queue.length - 1 &&
+						lastError.includes("HTTP 401") &&
+						Date.now() - lastAgyCliRefreshAt >= AGY_REFRESH_COOLDOWN_MS
+					) {
+						retriedAfterCliRefresh = true;
+						lastAgyCliRefreshAt = Date.now();
+						if (await refreshAgyCliKeyring(sharedSignal)) {
+							const refreshedRaw = await readAntigravityKeyringRaw(sharedSignal);
+							if (refreshedRaw) {
+								queue.push({ rawText: refreshedRaw, source: "keyring", mtimeMs: Date.now() + 1_000 });
+							}
+						}
+					}
 				}
 				if (bestResult) {
 					if (reqGen === generation) {
-						agyCache = { cacheKey: batchKey, at: Date.now(), data: bestResult.data };
+						agyCache = { cacheKey: bestResult.data.source, at: Date.now(), data: bestResult.data };
 					}
 					return { ok: true, data: bestResult.data };
 				}
