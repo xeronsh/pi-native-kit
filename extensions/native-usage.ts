@@ -1,4 +1,5 @@
-import { readdir, readFile, stat } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
@@ -47,7 +48,6 @@ interface AntigravityPoolQuota {
 
 interface AntigravityUsageData {
 	tier: string;
-	email?: string;
 	source: string;
 	pools: AntigravityPoolQuota[];
 }
@@ -76,22 +76,40 @@ interface LocalProviderUsage {
 	h5: LocalUsageWindow;
 	h24: LocalUsageWindow;
 	d7: LocalUsageWindow;
+	scannedFiles: number;
+	totalCandidateFiles: number;
+	truncated: boolean;
+}
+
+interface CachedParsedUsageRecord {
+	dedupeKey: string;
+	ts: number;
+	provider: string;
+	model: string;
+	inp: number;
+	out: number;
+	cacheR: number;
+	cacheW: number;
+}
+
+interface CachedJsonlFile {
+	mtimeMs: number;
+	size: number;
+	records: CachedParsedUsageRecord[];
 }
 
 const CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 const ANTIGRAVITY_API_BASE = "https://daily-cloudcode-pa.googleapis.com";
 const ANTIGRAVITY_UA = "antigravity";
 const REQUEST_TIMEOUT_MS = 15_000;
+const REPORT_DEADLINE_MS = 20_000;
 const STATUS_CACHE_MS = 60_000;
 const TIER_CACHE_MS = 10 * 60_000;
 const MAX_SESSION_FILES_TO_SCAN = 200;
-
-let lastCodexFetchAt = 0;
-let lastCodexData: CodexUsageResponse | null = null;
-let lastAgyFetchAt = 0;
-let lastAgyData: AntigravityUsageData | null = null;
-let lastAgyTierCache: { at: number; source: string; tier: string; project?: string } | null = null;
-let lastGeminiRateLimit: { at: number; retryAfterSec?: number; status: number } | null = null;
+const MAX_TOKEN_FILE_BYTES = 64 * 1024;
+const MAX_SESSION_FILE_BYTES = 32 * 1024 * 1024;
+const MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_PARSED_FILE_CACHE = 300;
 
 function extractAccountIdFromJwt(token: string | undefined): string | undefined {
 	if (!token) return undefined;
@@ -166,6 +184,90 @@ function emptyWindow(): LocalUsageWindow {
 	return { requests: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, byModel: {} };
 }
 
+function safeCodeToken(val: unknown): string | undefined {
+	if (typeof val === "number" && Number.isFinite(val)) return String(val);
+	if (typeof val === "string" && /^[a-zA-Z0-9_.-]{1,64}$/.test(val.trim())) return val.trim();
+	return undefined;
+}
+
+/**
+ * Open once with O_NONBLOCK, verify regular file via fstat, and read up to maxBytes
+ * to prevent FIFO blocking and OOM on malformed/huge files.
+ */
+async function readBoundedFileText(filePath: string, maxBytes: number): Promise<string | null> {
+	const flags = fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0);
+	let fh;
+	try {
+		fh = await open(filePath, flags);
+	} catch {
+		return null;
+	}
+	try {
+		const st = await fh.stat();
+		if (!st.isFile() || st.size === 0 || st.size > maxBytes) return null;
+		const chunks: Buffer[] = [];
+		let total = 0;
+		const buf = Buffer.allocUnsafe(Math.min(64 * 1024, maxBytes));
+		while (true) {
+			const { bytesRead } = await fh.read(buf, 0, buf.length, null);
+			if (bytesRead === 0) break;
+			total += bytesRead;
+			if (total > maxBytes) return null;
+			chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+		}
+		return Buffer.concat(chunks, total).toString("utf8");
+	} catch {
+		return null;
+	} finally {
+		await fh.close().catch(() => {});
+	}
+}
+
+async function readBoundedHttpText(res: Response, maxBytes: number): Promise<string> {
+	if (!res.body) return "";
+	const reader = res.body.getReader();
+	const decoder = new TextDecoder();
+	let total = 0;
+	let out = "";
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			total += value.byteLength;
+			if (total > maxBytes) {
+				await reader.cancel().catch(() => {});
+				throw new Error("Upstream response exceeded size limit.");
+			}
+			out += decoder.decode(value, { stream: true });
+		}
+		out += decoder.decode();
+		return out;
+	} finally {
+		reader.releaseLock();
+	}
+}
+
+async function formatSafeHttpError(res: Response): Promise<string> {
+	const parts: string[] = [`HTTP ${res.status}`];
+	const reqId = safeCodeToken(res.headers.get("x-request-id") ?? res.headers.get("request-id"));
+	try {
+		const raw = await readBoundedHttpText(res, 64 * 1024);
+		const parsed = JSON.parse(raw) as Record<string, unknown>;
+		const errObj = (parsed.error && typeof parsed.error === "object" ? parsed.error : parsed) as Record<string, unknown>;
+		const code = safeCodeToken(errObj.status) ?? safeCodeToken(errObj.code) ?? safeCodeToken(errObj.type);
+		if (code) parts.push(`code=${code}`);
+	} catch {
+		await res.body?.cancel().catch(() => {});
+	}
+	if (reqId) parts.push(`req=${reqId}`);
+	return parts.join(" ");
+}
+
+function combineDeadlineSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+	const timeout = AbortSignal.timeout(timeoutMs);
+	return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
 function computeSessionCacheStats(ctx: ExtensionContext): SessionCacheStats {
 	const stats: SessionCacheStats = {
 		turns: 0,
@@ -212,53 +314,6 @@ function computeSessionCacheStats(ctx: ExtensionContext): SessionCacheStats {
 	return stats;
 }
 
-async function fetchCodexUsage(
-	ctx: ExtensionContext,
-	force = false,
-	signal?: AbortSignal,
-): Promise<{ ok: true; data: CodexUsageResponse } | { ok: false; error: string }> {
-	if (!force && lastCodexData && Date.now() - lastCodexFetchAt < STATUS_CACHE_MS) {
-		return { ok: true, data: lastCodexData };
-	}
-
-	const models = getAvailableProviderModels(ctx, "openai-codex");
-	if (models.length === 0) {
-		return { ok: false, error: "Not logged in to openai-codex (run /login openai-codex)." };
-	}
-
-	const resolved = await ctx.modelRegistry.getApiKeyAndHeaders(models[0]);
-	if (!resolved.ok) {
-		return { ok: false, error: resolved.error || "No active openai-codex credentials." };
-	}
-
-	const headers: Record<string, string> = { ...(resolved.headers ?? {}), Accept: "application/json" };
-	const authKey = Object.keys(headers).find((k) => k.toLowerCase() === "authorization");
-	let token = resolved.apiKey ?? "";
-	if (!token && authKey) token = headers[authKey].replace(/^Bearer\s+/i, "");
-	if (!authKey && token) headers.Authorization = `Bearer ${token}`;
-	if (!Object.keys(headers).some((k) => k.toLowerCase() === "chatgpt-account-id")) {
-		const accountId = extractAccountIdFromJwt(token);
-		if (accountId) headers["ChatGPT-Account-Id"] = accountId;
-	}
-
-	const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-	const reqSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-
-	try {
-		const res = await fetch(CODEX_USAGE_URL, { method: "GET", headers, signal: reqSignal });
-		const text = await res.text();
-		if (!res.ok) {
-			return { ok: false, error: `HTTP ${res.status}: ${text.replace(/\s+/g, " ").trim().slice(0, 200)}` };
-		}
-		const data = JSON.parse(text) as CodexUsageResponse;
-		lastCodexData = data;
-		lastCodexFetchAt = Date.now();
-		return { ok: true, data };
-	} catch (err) {
-		return { ok: false, error: err instanceof Error ? err.message : String(err) };
-	}
-}
-
 interface TokenCandidate {
 	path: string;
 	source: string;
@@ -299,7 +354,7 @@ async function discoverAntigravityTokenFiles(): Promise<TokenCandidate[]> {
 	return found;
 }
 
-function extractAntigravityToken(raw: Record<string, unknown>): { access?: string; email?: string } {
+function extractAntigravityToken(raw: Record<string, unknown>): { access?: string } {
 	const nested = raw.token && typeof raw.token === "object" ? (raw.token as Record<string, unknown>) : raw;
 	const access =
 		typeof nested.access_token === "string"
@@ -309,8 +364,7 @@ function extractAntigravityToken(raw: Record<string, unknown>): { access?: strin
 				: typeof raw.token === "string"
 					? raw.token
 					: undefined;
-	const email = typeof raw.id_token_email === "string" ? raw.id_token_email : undefined;
-	return { access, email };
+	return { access };
 }
 
 function classifyAntigravityPool(modelId: string): { key: string; label: string; shortLabel: string } | null {
@@ -321,233 +375,23 @@ function classifyAntigravityPool(modelId: string): { key: string; label: string;
 	return { key: "other", label: "Other", shortLabel: "Oth" };
 }
 
-async function fetchAntigravityUsage(
-	force = false,
-	signal?: AbortSignal,
-): Promise<{ ok: true; data: AntigravityUsageData } | { ok: false; error: string }> {
-	if (!force && lastAgyData && Date.now() - lastAgyFetchAt < STATUS_CACHE_MS) {
-		return { ok: true, data: lastAgyData };
-	}
-
-	const candidates = await discoverAntigravityTokenFiles();
-	if (candidates.length === 0) {
+function summarizeCodexDetails(d: CodexUsageResponse): Record<string, unknown> {
+	const summarizeWindow = (w: CodexWindow | null | undefined) => {
+		if (!w || typeof w.used_percent !== "number") return undefined;
 		return {
-			ok: false,
-			error: "No local Antigravity OAuth token found (sign in via Antigravity CLI / T3 Code, or set PI_ANTIGRAVITY_TOKEN_FILE).",
+			label: formatWindowLabel(w.limit_window_seconds),
+			remainingPct: Math.max(0, 100 - w.used_percent),
+			resetAfterSeconds: w.reset_after_seconds,
+			resetAt: w.reset_at,
 		};
-	}
-
-	let lastError = "No valid Antigravity OAuth token available.";
-	for (const cand of candidates) {
-		let access: string | undefined;
-		let email: string | undefined;
-		try {
-			const parsed = JSON.parse(await readFile(cand.path, "utf8")) as Record<string, unknown>;
-			({ access, email } = extractAntigravityToken(parsed));
-		} catch {
-			continue;
-		}
-		if (!access) continue;
-
-		const headers = {
-			Authorization: `Bearer ${access}`,
-			"Content-Type": "application/json",
-			"User-Agent": ANTIGRAVITY_UA,
-		};
-
-		const makeSignal = () => {
-			const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-			return signal ? AbortSignal.any([signal, timeout]) : timeout;
-		};
-
-		try {
-			let tier = "Antigravity";
-			let project: string | undefined;
-			if (lastAgyTierCache && lastAgyTierCache.source === cand.source && Date.now() - lastAgyTierCache.at < TIER_CACHE_MS) {
-				tier = lastAgyTierCache.tier;
-				project = lastAgyTierCache.project;
-			} else {
-				const loadRes = await fetch(`${ANTIGRAVITY_API_BASE}/v1internal:loadCodeAssist`, {
-					method: "POST",
-					headers,
-					body: JSON.stringify({
-						metadata: { ideType: "IDE_UNSPECIFIED", platform: "PLATFORM_UNSPECIFIED", pluginType: "GEMINI" },
-					}),
-					signal: makeSignal(),
-				});
-				if (loadRes.status === 401 || loadRes.status === 403) {
-					lastError = `Antigravity token (${cand.source}) expired or unauthorized (HTTP ${loadRes.status}).`;
-					continue;
-				}
-				if (loadRes.ok) {
-					const ld = (await loadRes.json()) as Record<string, unknown>;
-					const paidTier = ld.paidTier as Record<string, unknown> | undefined;
-					const curTier = ld.currentTier as Record<string, unknown> | undefined;
-					tier =
-						(typeof paidTier?.name === "string" && paidTier.name) ||
-						(typeof paidTier?.id === "string" && paidTier.id) ||
-						(typeof curTier?.name === "string" && curTier.name) ||
-						"Antigravity";
-					if (typeof ld.cloudaicompanionProject === "string" && ld.cloudaicompanionProject) {
-						project = ld.cloudaicompanionProject;
-					}
-					lastAgyTierCache = { at: Date.now(), source: cand.source, tier, project };
-				}
-			}
-
-			const modelsRes = await fetch(`${ANTIGRAVITY_API_BASE}/v1internal:fetchAvailableModels`, {
-				method: "POST",
-				headers,
-				body: JSON.stringify(project ? { project } : {}),
-				signal: makeSignal(),
-			});
-			if (modelsRes.status === 401 || modelsRes.status === 403) {
-				lastError = `Antigravity token (${cand.source}) expired or unauthorized (HTTP ${modelsRes.status}).`;
-				continue;
-			}
-			if (!modelsRes.ok) {
-				const errText = (await modelsRes.text()).replace(/\s+/g, " ").trim().slice(0, 160);
-				lastError = `HTTP ${modelsRes.status}: ${errText}`;
-				continue;
-			}
-
-			const payload = (await modelsRes.json()) as {
-				models?: Record<string, { quotaInfo?: { remainingFraction?: number; resetTime?: string } }>;
-			};
-			const poolMap = new Map<string, AntigravityPoolQuota>();
-
-			for (const [modelId, info] of Object.entries(payload.models ?? {})) {
-				const q = info?.quotaInfo;
-				if (!q || typeof q.remainingFraction !== "number") continue;
-				if (!q.resetTime) continue;
-				const bucket = classifyAntigravityPool(modelId);
-				if (!bucket) continue;
-
-				const pct = Math.max(0, Math.min(100, q.remainingFraction * 100));
-				const resetMs = Date.parse(q.resetTime);
-				const validReset = Number.isFinite(resetMs) ? resetMs : undefined;
-				const existing = poolMap.get(bucket.key);
-				if (!existing) {
-					poolMap.set(bucket.key, {
-						label: bucket.label,
-						shortLabel: bucket.shortLabel,
-						remainingPct: pct,
-						resetAtMs: validReset,
-						modelCount: 1,
-					});
-				} else {
-					existing.modelCount += 1;
-					if (pct < existing.remainingPct) {
-						existing.remainingPct = pct;
-						existing.resetAtMs = validReset;
-					}
-				}
-			}
-
-			const order = ["gemini", "claude", "other"];
-			const pools = order
-				.map((k) => poolMap.get(k))
-				.filter((p): p is AntigravityPoolQuota => Boolean(p));
-
-			const data: AntigravityUsageData = { tier, email, source: cand.source, pools };
-			lastAgyData = data;
-			lastAgyFetchAt = Date.now();
-			return { ok: true, data };
-		} catch (err) {
-			lastError = err instanceof Error ? err.message : String(err);
-		}
-	}
-
-	return { ok: false, error: lastError };
-}
-
-async function scanLocalProviderUsage(provider: string): Promise<LocalProviderUsage> {
-	const result: LocalProviderUsage = { h5: emptyWindow(), h24: emptyWindow(), d7: emptyWindow() };
-	const sessionsRoot = join(getAgentDir(), "sessions");
-	const now = Date.now();
-	const cutoff7d = now - 7 * 86_400_000;
-	const cutoff24h = now - 86_400_000;
-	const cutoff5h = now - 5 * 3_600_000;
-
-	const jsonlFiles: Array<{ path: string; mtimeMs: number }> = [];
-	try {
-		const projectDirs = await readdir(sessionsRoot, { withFileTypes: true });
-		for (const dir of projectDirs) {
-			if (!dir.isDirectory()) continue;
-			const dirPath = join(sessionsRoot, dir.name);
-			let entries;
-			try {
-				entries = await readdir(dirPath, { withFileTypes: true });
-			} catch {
-				continue;
-			}
-			for (const entry of entries) {
-				if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
-				const full = join(dirPath, entry.name);
-				try {
-					const st = await stat(full);
-					if (st.mtimeMs >= cutoff7d) {
-						jsonlFiles.push({ path: full, mtimeMs: st.mtimeMs });
-					}
-				} catch {
-					// Skip unreadable file
-				}
-			}
-		}
-	} catch {
-		return result;
-	}
-
-	jsonlFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
-	const targets = jsonlFiles.slice(0, MAX_SESSION_FILES_TO_SCAN);
-
-	const addToWindow = (win: LocalUsageWindow, model: string, inp: number, out: number, cacheR: number, cacheW: number) => {
-		win.requests += 1;
-		win.inputTokens += inp;
-		win.outputTokens += out;
-		win.cacheReadTokens += cacheR;
-		win.cacheWriteTokens += cacheW;
-		const m = win.byModel[model] ?? { requests: 0, totalTokens: 0 };
-		m.requests += 1;
-		m.totalTokens += inp + out + cacheR + cacheW;
-		win.byModel[model] = m;
 	};
-
-	for (const file of targets) {
-		let content: string;
-		try {
-			content = await readFile(file.path, "utf8");
-		} catch {
-			continue;
-		}
-		for (const line of content.split("\n")) {
-			if (!line || !line.includes(provider)) continue;
-			try {
-				const entry = JSON.parse(line) as Record<string, unknown>;
-				const msg = entry.message as Record<string, unknown> | undefined;
-				if (!msg || msg.role !== "assistant" || msg.provider !== provider) continue;
-
-				const tsRaw = msg.timestamp ?? entry.timestamp;
-				const ts = typeof tsRaw === "number" ? tsRaw : typeof tsRaw === "string" ? Date.parse(tsRaw) : NaN;
-				if (!Number.isFinite(ts) || ts < cutoff7d) continue;
-
-				const usage = msg.usage as Record<string, unknown> | undefined;
-				const inp = typeof usage?.input === "number" ? usage.input : 0;
-				const out = typeof usage?.output === "number" ? usage.output : 0;
-				const cacheR = typeof usage?.cacheRead === "number" ? usage.cacheRead : 0;
-				const cacheW = typeof usage?.cacheWrite === "number" ? usage.cacheWrite : 0;
-				const model = typeof msg.model === "string" ? msg.model : "unknown";
-
-				addToWindow(result.d7, model, inp, out, cacheR, cacheW);
-				if (ts >= cutoff24h) addToWindow(result.h24, model, inp, out, cacheR, cacheW);
-				if (ts >= cutoff5h) addToWindow(result.h5, model, inp, out, cacheR, cacheW);
-			} catch {
-				// Skip malformed line
-			}
-		}
-	}
-
-	return result;
+	return {
+		plan: d.plan_type ?? "unknown",
+		limitReached: Boolean(d.rate_limit?.limit_reached),
+		primary: summarizeWindow(d.rate_limit?.primary_window),
+		secondary: summarizeWindow(d.rate_limit?.secondary_window),
+		resetCredits: d.rate_limit_reset_credits?.available_count,
+	};
 }
 
 function formatSessionCacheSection(cache: SessionCacheStats): string {
@@ -612,6 +456,7 @@ function formatGeminiSection(
 	loggedIn: boolean,
 	agyRes: { ok: true; data: AntigravityUsageData } | { ok: false; error: string } | null,
 	local: LocalProviderUsage,
+	lastRateLimit: { at: number; retryAfterSec?: number; status: number } | null,
 ): string {
 	const headerPlan = agyRes?.ok ? agyRes.data.tier : loggedIn ? "logged in" : "not logged in";
 	const lines: string[] = [`## Antigravity / Google AI Plan (${headerPlan})`];
@@ -652,10 +497,14 @@ function formatGeminiSection(
 		lines.push(`- 7d by model: ${top}`);
 	}
 
-	if (lastGeminiRateLimit && Date.now() - lastGeminiRateLimit.at < 3_600_000) {
-		const ago = formatDuration(Math.floor((Date.now() - lastGeminiRateLimit.at) / 1000));
-		const retry = lastGeminiRateLimit.retryAfterSec ? `, retry-after ${formatDuration(lastGeminiRateLimit.retryAfterSec)}` : "";
-		lines.push(`- Recent rate limit: HTTP ${lastGeminiRateLimit.status} (${ago} ago${retry})`);
+	if (local.truncated) {
+		lines.push(`- Note: scanned newest ${local.scannedFiles} of ${local.totalCandidateFiles} recent session files`);
+	}
+
+	if (lastRateLimit && Date.now() - lastRateLimit.at < 3_600_000) {
+		const ago = formatDuration(Math.floor((Date.now() - lastRateLimit.at) / 1000));
+		const retry = lastRateLimit.retryAfterSec ? `, retry-after ${formatDuration(lastRateLimit.retryAfterSec)}` : "";
+		lines.push(`- Recent rate limit: HTTP ${lastRateLimit.status} (${ago} ago${retry})`);
 	}
 
 	return lines.join("\n");
@@ -695,88 +544,505 @@ function buildCompactStatus(
 	return segments.length > 0 ? segments.join(" | ") : undefined;
 }
 
-async function buildUsageReport(
-	ctx: ExtensionContext,
-	provider: "all" | "codex" | "gemini" | "antigravity",
-	force: boolean,
-	signal?: AbortSignal,
-): Promise<{ text: string; details: Record<string, unknown> }> {
-	const sections: string[] = [];
-	const details: Record<string, unknown> = {};
-
-	const cacheStats = computeSessionCacheStats(ctx);
-	sections.push(formatSessionCacheSection(cacheStats));
-	details.sessionCache = cacheStats;
-
-	const wantCodex = provider === "all" || provider === "codex";
-	const wantGemini = provider === "all" || provider === "gemini" || provider === "antigravity";
-
-	const [codexRes, agyRes, geminiLocal] = await Promise.all([
-		wantCodex ? fetchCodexUsage(ctx, force, signal) : Promise.resolve(null),
-		wantGemini ? fetchAntigravityUsage(force, signal) : Promise.resolve(null),
-		wantGemini ? scanLocalProviderUsage("google-ai-plan") : Promise.resolve(null),
-	]);
-
-	if (codexRes) {
-		sections.push(formatCodexSection(codexRes));
-		details.codex = codexRes.ok ? codexRes.data : { error: codexRes.error };
-	}
-	if (geminiLocal) {
-		const loggedIn = getAvailableProviderModels(ctx, "google-ai-plan").length > 0;
-		sections.push(formatGeminiSection(loggedIn, agyRes, geminiLocal));
-		details.antigravity = agyRes?.ok ? agyRes.data : agyRes ? { error: agyRes.error } : null;
-		details.gemini = { loggedIn, local: geminiLocal, lastRateLimit: lastGeminiRateLimit };
-	}
-
-	return { text: sections.join("\n\n"), details };
-}
-
-const checkUsageTool = defineTool({
-	name: "check_usage",
-	label: "Check Subscription Usage",
-	description:
-		"Check live OpenAI Codex quota (5h/7d), live Antigravity / Google AI Ultra quota (Gemini & Claude pools), local Google AI Plan usage (5h/24h/7d), and current session prompt cache hit rate.",
-	promptSnippet: "Check Codex, Antigravity quota, and session cache hit rate",
-	parameters: Type.Object({
-		provider: Type.Optional(
-			Type.Union(
-				[Type.Literal("all"), Type.Literal("codex"), Type.Literal("gemini"), Type.Literal("antigravity")],
-				{
-					description: 'Which subscription to query (default: "all").',
-				},
-			),
-		),
-	}),
-
-	async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-		const report = await buildUsageReport(ctx, params.provider ?? "all", true, signal);
-		return {
-			content: [{ type: "text", text: report.text }],
-			details: report.details,
-		};
-	},
-});
-
 export default function (pi: ExtensionAPI) {
-	pi.registerTool(checkUsageTool);
+	// Per-extension-instance state (isolated across sessions/reloads).
+	let codexCache: { accountKey: string; at: number; data: CodexUsageResponse } | null = null;
+	let codexInFlight: { accountKey: string; promise: Promise<{ ok: true; data: CodexUsageResponse } | { ok: false; error: string }> } | null = null;
+	let agyCache: { cacheKey: string; at: number; data: AntigravityUsageData } | null = null;
+	let agyTierCache: { cacheKey: string; at: number; tier: string; project?: string } | null = null;
+	let agyInFlight: Promise<{ ok: true; data: AntigravityUsageData } | { ok: false; error: string }> | null = null;
+	let lastGeminiRateLimit: { at: number; retryAfterSec?: number; status: number } | null = null;
+	const parsedFileCache = new Map<string, CachedJsonlFile>();
+
+	let activeController: AbortController | null = null;
+	let generation = 0;
+
+	const cancelBackgroundWork = () => {
+		generation += 1;
+		if (activeController) {
+			activeController.abort();
+			activeController = null;
+		}
+	};
+
+	async function fetchCodexUsage(
+		ctx: ExtensionContext,
+		force = false,
+		signal?: AbortSignal,
+	): Promise<{ ok: true; data: CodexUsageResponse } | { ok: false; error: string }> {
+		const models = getAvailableProviderModels(ctx, "openai-codex");
+		if (models.length === 0) {
+			codexCache = null;
+			return { ok: false, error: "Not logged in to openai-codex (run /login openai-codex)." };
+		}
+
+		const resolved = await ctx.modelRegistry.getApiKeyAndHeaders(models[0]);
+		if (!resolved.ok) {
+			codexCache = null;
+			return { ok: false, error: "Not authenticated for openai-codex (token missing or refresh failed). Run /login openai-codex." };
+		}
+
+		const headers: Record<string, string> = { ...(resolved.headers ?? {}), Accept: "application/json" };
+		const authKey = Object.keys(headers).find((k) => k.toLowerCase() === "authorization");
+		let token = resolved.apiKey ?? "";
+		if (!token && authKey) token = headers[authKey].replace(/^Bearer\s+/i, "");
+		if (!token && !authKey) {
+			codexCache = null;
+			return { ok: false, error: "Missing credentials for openai-codex. Run /login openai-codex." };
+		}
+		if (!authKey && token) headers.Authorization = `Bearer ${token}`;
+
+		let accountId = Object.entries(headers).find(([k]) => k.toLowerCase() === "chatgpt-account-id")?.[1];
+		if (!accountId) {
+			accountId = extractAccountIdFromJwt(token);
+			if (accountId) headers["ChatGPT-Account-Id"] = accountId;
+		}
+		const accountKey = accountId || "default";
+
+		if (!force && codexCache && codexCache.accountKey === accountKey && Date.now() - codexCache.at < STATUS_CACHE_MS) {
+			return { ok: true, data: codexCache.data };
+		}
+		if (!force && codexInFlight && codexInFlight.accountKey === accountKey) {
+			return codexInFlight.promise;
+		}
+
+		const reqGen = generation;
+		const reqSignal = combineDeadlineSignal(signal, REQUEST_TIMEOUT_MS);
+
+		const run = (async (): Promise<{ ok: true; data: CodexUsageResponse } | { ok: false; error: string }> => {
+			try {
+				const res = await fetch(CODEX_USAGE_URL, { method: "GET", headers, signal: reqSignal });
+				if (!res.ok) {
+					return { ok: false, error: await formatSafeHttpError(res) };
+				}
+				const text = await readBoundedHttpText(res, MAX_HTTP_BODY_BYTES);
+				const data = JSON.parse(text) as CodexUsageResponse;
+				if (reqGen === generation) {
+					codexCache = { accountKey, at: Date.now(), data };
+				}
+				return { ok: true, data };
+			} catch (err) {
+				return { ok: false, error: err instanceof Error ? err.message : "Codex usage request failed" };
+			} finally {
+				if (codexInFlight?.promise === run) codexInFlight = null;
+			}
+		})();
+
+		if (!force) codexInFlight = { accountKey, promise: run };
+		return run;
+	}
+
+	async function fetchAntigravityUsage(
+		force = false,
+		signal?: AbortSignal,
+	): Promise<{ ok: true; data: AntigravityUsageData } | { ok: false; error: string }> {
+		const candidates = await discoverAntigravityTokenFiles();
+		if (candidates.length === 0) {
+			agyCache = null;
+			return {
+				ok: false,
+				error: "No local Antigravity OAuth token found (sign in via Antigravity CLI / T3 Code, or set PI_ANTIGRAVITY_TOKEN_FILE).",
+			};
+		}
+
+		const envEmail = process.env.PI_ANTIGRAVITY_EMAIL?.trim().toLowerCase();
+		const envPin = Boolean(process.env.PI_ANTIGRAVITY_TOKEN_FILE?.trim());
+		const batchKey = candidates.slice(0, 4).map((c) => `${c.path}:${c.mtimeMs}`).join("|");
+		if (!force && agyCache && agyCache.cacheKey === batchKey && Date.now() - agyCache.at < STATUS_CACHE_MS) {
+			return { ok: true, data: agyCache.data };
+		}
+		if (!force && agyInFlight) return agyInFlight;
+
+		const reqGen = generation;
+		const sharedSignal = combineDeadlineSignal(signal, REPORT_DEADLINE_MS);
+		const tierRank = (tier: string): number => {
+			const t = tier.toLowerCase();
+			if (t.includes("ultra")) return 3;
+			if (t.includes("pro")) return 2;
+			if (t.includes("standard") || t.includes("plus")) return 1;
+			return 0;
+		};
+
+		const run = (async (): Promise<{ ok: true; data: AntigravityUsageData } | { ok: false; error: string }> => {
+			let lastError = "No valid Antigravity OAuth token available.";
+			let bestResult: { rank: number; data: AntigravityUsageData } | null = null;
+			try {
+				for (const cand of candidates.slice(0, 4)) {
+					if (sharedSignal.aborted) {
+						return { ok: false, error: "Request cancelled or timed out." };
+					}
+
+					const rawText = await readBoundedFileText(cand.path, MAX_TOKEN_FILE_BYTES);
+					if (!rawText) continue;
+
+					let access: string | undefined;
+					let candEmail: string | undefined;
+					try {
+						const parsed = JSON.parse(rawText) as Record<string, unknown>;
+						({ access } = extractAntigravityToken(parsed));
+						candEmail = typeof parsed.id_token_email === "string" ? parsed.id_token_email.trim().toLowerCase() : undefined;
+					} catch {
+						continue;
+					}
+					if (!access) continue;
+					if (envEmail && candEmail !== envEmail) continue;
+
+					const candKey = `${cand.path}:${cand.mtimeMs}`;
+					const headers = {
+						Authorization: `Bearer ${access}`,
+						"Content-Type": "application/json",
+						"User-Agent": ANTIGRAVITY_UA,
+					};
+
+					try {
+						let tier = "Antigravity";
+						let project: string | undefined;
+						if (agyTierCache && agyTierCache.cacheKey === candKey && Date.now() - agyTierCache.at < TIER_CACHE_MS) {
+							tier = agyTierCache.tier;
+							project = agyTierCache.project;
+						} else {
+							const loadRes = await fetch(`${ANTIGRAVITY_API_BASE}/v1internal:loadCodeAssist`, {
+								method: "POST",
+								headers,
+								body: JSON.stringify({
+									metadata: { ideType: "IDE_UNSPECIFIED", platform: "PLATFORM_UNSPECIFIED", pluginType: "GEMINI" },
+								}),
+								signal: sharedSignal,
+							});
+							if (loadRes.status === 401 || loadRes.status === 403) {
+								await loadRes.body?.cancel().catch(() => {});
+								lastError = `Antigravity token (${cand.source}) expired or unauthorized (HTTP ${loadRes.status}).`;
+								continue;
+							}
+							if (loadRes.ok) {
+								const ldText = await readBoundedHttpText(loadRes, MAX_HTTP_BODY_BYTES);
+								const ld = JSON.parse(ldText) as Record<string, unknown>;
+								const paidTier = ld.paidTier as Record<string, unknown> | undefined;
+								const curTier = ld.currentTier as Record<string, unknown> | undefined;
+								tier =
+									(typeof paidTier?.name === "string" && paidTier.name) ||
+									(typeof paidTier?.id === "string" && paidTier.id) ||
+									(typeof curTier?.name === "string" && curTier.name) ||
+									"Antigravity";
+								if (typeof ld.cloudaicompanionProject === "string" && ld.cloudaicompanionProject) {
+									project = ld.cloudaicompanionProject;
+								}
+								if (reqGen === generation) {
+									agyTierCache = { cacheKey: candKey, at: Date.now(), tier, project };
+								}
+							} else {
+								await loadRes.body?.cancel().catch(() => {});
+							}
+						}
+
+						if (sharedSignal.aborted) {
+							return { ok: false, error: "Request cancelled or timed out." };
+						}
+
+						const modelsRes = await fetch(`${ANTIGRAVITY_API_BASE}/v1internal:fetchAvailableModels`, {
+							method: "POST",
+							headers,
+							body: JSON.stringify(project ? { project } : {}),
+							signal: sharedSignal,
+						});
+						if (modelsRes.status === 401 || modelsRes.status === 403) {
+							await modelsRes.body?.cancel().catch(() => {});
+							lastError = `Antigravity token (${cand.source}) expired or unauthorized (HTTP ${modelsRes.status}).`;
+							continue;
+						}
+						if (!modelsRes.ok) {
+							lastError = await formatSafeHttpError(modelsRes);
+							continue;
+						}
+
+						const payloadText = await readBoundedHttpText(modelsRes, MAX_HTTP_BODY_BYTES);
+						const payload = JSON.parse(payloadText) as {
+							models?: Record<string, { quotaInfo?: { remainingFraction?: number; resetTime?: string } }>;
+						};
+						const poolMap = new Map<string, AntigravityPoolQuota>();
+
+						for (const [modelId, info] of Object.entries(payload.models ?? {})) {
+							const q = info?.quotaInfo;
+							if (!q || typeof q.remainingFraction !== "number" || !q.resetTime) continue;
+							const bucket = classifyAntigravityPool(modelId);
+							if (!bucket) continue;
+
+							const pct = Math.max(0, Math.min(100, q.remainingFraction * 100));
+							const resetMs = Date.parse(q.resetTime);
+							const validReset = Number.isFinite(resetMs) ? resetMs : undefined;
+							const existing = poolMap.get(bucket.key);
+							if (!existing) {
+								poolMap.set(bucket.key, {
+									label: bucket.label,
+									shortLabel: bucket.shortLabel,
+									remainingPct: pct,
+									resetAtMs: validReset,
+									modelCount: 1,
+								});
+							} else {
+								existing.modelCount += 1;
+								if (pct < existing.remainingPct) {
+									existing.remainingPct = pct;
+									existing.resetAtMs = validReset;
+								}
+							}
+						}
+
+						const order = ["gemini", "claude", "other"];
+						const pools = order
+							.map((k) => poolMap.get(k))
+							.filter((p): p is AntigravityPoolQuota => Boolean(p));
+
+						const data: AntigravityUsageData = { tier, source: cand.source, pools };
+						const rank = tierRank(tier);
+						if (!bestResult || rank > bestResult.rank) {
+							bestResult = { rank, data };
+						}
+						// Stop immediately once we hit Ultra, or when explicitly pinned by env.
+						if (rank >= 3 || envPin || Boolean(envEmail)) break;
+					} catch (err) {
+						if (sharedSignal.aborted) {
+							return { ok: false, error: "Request cancelled or timed out." };
+						}
+						lastError = err instanceof Error ? err.message : "Antigravity quota request failed";
+					}
+				}
+				if (bestResult) {
+					if (reqGen === generation) {
+						agyCache = { cacheKey: batchKey, at: Date.now(), data: bestResult.data };
+					}
+					return { ok: true, data: bestResult.data };
+				}
+				return { ok: false, error: lastError };
+			} finally {
+				if (agyInFlight === run) agyInFlight = null;
+			}
+		})();
+
+		if (!force) agyInFlight = run;
+		return run;
+	}
+
+	async function parseSessionFileCached(filePath: string, mtimeMs: number, size: number): Promise<CachedParsedUsageRecord[]> {
+		const cached = parsedFileCache.get(filePath);
+		if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
+			return cached.records;
+		}
+		const content = await readBoundedFileText(filePath, MAX_SESSION_FILE_BYTES);
+		if (!content) return [];
+
+		const records: CachedParsedUsageRecord[] = [];
+		for (const line of content.split("\n")) {
+			if (!line || !line.includes('"assistant"')) continue;
+			try {
+				const entry = JSON.parse(line) as Record<string, unknown>;
+				const msg = entry.message as Record<string, unknown> | undefined;
+				if (!msg || msg.role !== "assistant" || typeof msg.provider !== "string") continue;
+
+				const tsRaw = msg.timestamp ?? entry.timestamp;
+				const ts = typeof tsRaw === "number" ? tsRaw : typeof tsRaw === "string" ? Date.parse(tsRaw) : NaN;
+				if (!Number.isFinite(ts)) continue;
+
+				const usage = msg.usage as Record<string, unknown> | undefined;
+				const inp = typeof usage?.input === "number" ? usage.input : 0;
+				const out = typeof usage?.output === "number" ? usage.output : 0;
+				const cacheR = typeof usage?.cacheRead === "number" ? usage.cacheRead : 0;
+				const cacheW = typeof usage?.cacheWrite === "number" ? usage.cacheWrite : 0;
+				const model = typeof msg.model === "string" ? msg.model : "unknown";
+				const entryId = typeof entry.id === "string" ? entry.id : "";
+				const dedupeKey = `${entryId}|${ts}|${msg.provider}|${model}|${inp}|${out}|${cacheR}|${cacheW}`;
+
+				records.push({ dedupeKey, ts, provider: msg.provider, model, inp, out, cacheR, cacheW });
+			} catch {
+				// Skip malformed line
+			}
+		}
+
+		if (parsedFileCache.size >= MAX_PARSED_FILE_CACHE) {
+			const oldest = parsedFileCache.keys().next().value;
+			if (oldest) parsedFileCache.delete(oldest);
+		}
+		parsedFileCache.set(filePath, { mtimeMs, size, records });
+		return records;
+	}
+
+	async function scanLocalProviderUsage(provider: string, signal?: AbortSignal): Promise<LocalProviderUsage> {
+		const result: LocalProviderUsage = {
+			h5: emptyWindow(),
+			h24: emptyWindow(),
+			d7: emptyWindow(),
+			scannedFiles: 0,
+			totalCandidateFiles: 0,
+			truncated: false,
+		};
+		const sessionsRoot = join(getAgentDir(), "sessions");
+		const now = Date.now();
+		const cutoff7d = now - 7 * 86_400_000;
+		const cutoff24h = now - 86_400_000;
+		const cutoff5h = now - 5 * 3_600_000;
+
+		const jsonlFiles: Array<{ path: string; mtimeMs: number; size: number }> = [];
+		try {
+			const projectDirs = await readdir(sessionsRoot, { withFileTypes: true });
+			for (const dir of projectDirs) {
+				if (signal?.aborted) return result;
+				if (!dir.isDirectory()) continue;
+				const dirPath = join(sessionsRoot, dir.name);
+				let entries;
+				try {
+					entries = await readdir(dirPath, { withFileTypes: true });
+				} catch {
+					continue;
+				}
+				for (const entry of entries) {
+					if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+					const full = join(dirPath, entry.name);
+					try {
+						const st = await stat(full);
+						if (st.mtimeMs >= cutoff7d && st.size <= MAX_SESSION_FILE_BYTES) {
+							jsonlFiles.push({ path: full, mtimeMs: st.mtimeMs, size: st.size });
+						}
+					} catch {
+						// Skip unreadable file
+					}
+				}
+			}
+		} catch {
+			return result;
+		}
+
+		jsonlFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
+		result.totalCandidateFiles = jsonlFiles.length;
+		const targets = jsonlFiles.slice(0, MAX_SESSION_FILES_TO_SCAN);
+		result.scannedFiles = targets.length;
+		result.truncated = jsonlFiles.length > targets.length;
+
+		const addToWindow = (win: LocalUsageWindow, model: string, inp: number, out: number, cacheR: number, cacheW: number) => {
+			win.requests += 1;
+			win.inputTokens += inp;
+			win.outputTokens += out;
+			win.cacheReadTokens += cacheR;
+			win.cacheWriteTokens += cacheW;
+			const m = win.byModel[model] ?? { requests: 0, totalTokens: 0 };
+			m.requests += 1;
+			m.totalTokens += inp + out + cacheR + cacheW;
+			win.byModel[model] = m;
+		};
+
+		// Deduplicate forked session ancestor messages across files.
+		const seenRecords = new Set<string>();
+		for (const file of targets) {
+			if (signal?.aborted) break;
+			const records = await parseSessionFileCached(file.path, file.mtimeMs, file.size);
+			for (const rec of records) {
+				if (rec.provider !== provider || rec.ts < cutoff7d) continue;
+				if (seenRecords.has(rec.dedupeKey)) continue;
+				seenRecords.add(rec.dedupeKey);
+				addToWindow(result.d7, rec.model, rec.inp, rec.out, rec.cacheR, rec.cacheW);
+				if (rec.ts >= cutoff24h) addToWindow(result.h24, rec.model, rec.inp, rec.out, rec.cacheR, rec.cacheW);
+				if (rec.ts >= cutoff5h) addToWindow(result.h5, rec.model, rec.inp, rec.out, rec.cacheR, rec.cacheW);
+			}
+		}
+
+		return result;
+	}
+
+	async function buildUsageReport(
+		ctx: ExtensionContext,
+		provider: "all" | "codex" | "gemini" | "antigravity",
+		force: boolean,
+		signal?: AbortSignal,
+	): Promise<{ text: string; details: Record<string, unknown> }> {
+		const reportSignal = combineDeadlineSignal(signal, REPORT_DEADLINE_MS);
+		const sections: string[] = [];
+		const details: Record<string, unknown> = {};
+
+		const cacheStats = computeSessionCacheStats(ctx);
+		sections.push(formatSessionCacheSection(cacheStats));
+		details.sessionCache = cacheStats;
+
+		const wantCodex = provider === "all" || provider === "codex";
+		const wantGemini = provider === "all" || provider === "gemini" || provider === "antigravity";
+
+		const [codexRes, agyRes, geminiLocal] = await Promise.all([
+			wantCodex ? fetchCodexUsage(ctx, force, reportSignal) : Promise.resolve(null),
+			wantGemini ? fetchAntigravityUsage(force, reportSignal) : Promise.resolve(null),
+			wantGemini ? scanLocalProviderUsage("google-ai-plan", reportSignal) : Promise.resolve(null),
+		]);
+
+		if (codexRes) {
+			sections.push(formatCodexSection(codexRes));
+			details.codex = codexRes.ok ? summarizeCodexDetails(codexRes.data) : { error: codexRes.error };
+		}
+		if (geminiLocal) {
+			const loggedIn = getAvailableProviderModels(ctx, "google-ai-plan").length > 0;
+			sections.push(formatGeminiSection(loggedIn, agyRes, geminiLocal, lastGeminiRateLimit));
+			details.antigravity = agyRes?.ok
+				? { tier: agyRes.data.tier, pools: agyRes.data.pools }
+				: agyRes
+					? { error: agyRes.error }
+					: null;
+			details.gemini = { loggedIn, local: geminiLocal };
+		}
+
+		return { text: sections.join("\n\n"), details };
+	}
 
 	const renderFooterStatus = (ctx: ExtensionContext) => {
 		if (!ctx.hasUI) return;
 		const cache = computeSessionCacheStats(ctx);
-		const compact = buildCompactStatus(lastCodexData, lastAgyData, cache);
+		const compact = buildCompactStatus(codexCache?.data ?? null, agyCache?.data ?? null, cache);
 		if (compact) ctx.ui.setStatus("native-usage", compact);
 	};
 
 	const refreshFooterQuotas = async (ctx: ExtensionContext, force = false) => {
 		if (!ctx.hasUI) return;
 		renderFooterStatus(ctx);
+
+		const reqGen = generation;
+		if (!activeController || activeController.signal.aborted) {
+			activeController = new AbortController();
+		}
+		const signal = activeController.signal;
+
 		const hasCodex = getAvailableProviderModels(ctx, "openai-codex").length > 0;
+		if (!hasCodex) codexCache = null;
+
 		await Promise.allSettled([
-			hasCodex ? fetchCodexUsage(ctx, force) : Promise.resolve(null),
-			fetchAntigravityUsage(force),
+			hasCodex ? fetchCodexUsage(ctx, force, signal) : Promise.resolve(null),
+			fetchAntigravityUsage(force, signal),
 		]);
-		renderFooterStatus(ctx);
+
+		if (reqGen === generation && !signal.aborted) {
+			renderFooterStatus(ctx);
+		}
 	};
+
+	const checkUsageTool = defineTool({
+		name: "check_usage",
+		label: "Check Subscription Usage",
+		description:
+			"Check live OpenAI Codex quota (5h/7d), live Antigravity / Google AI Ultra quota (Gemini & Claude pools), local Google AI Plan usage (5h/24h/7d), and current session prompt cache hit rate.",
+		promptSnippet: "Check Codex, Antigravity quota, and session cache hit rate",
+		parameters: Type.Object({
+			provider: Type.Optional(
+				Type.Union(
+					[Type.Literal("all"), Type.Literal("codex"), Type.Literal("gemini"), Type.Literal("antigravity")],
+					{ description: 'Which subscription to query (default: "all").' },
+				),
+			),
+		}),
+
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			const report = await buildUsageReport(ctx, params.provider ?? "all", true, signal);
+			return {
+				content: [{ type: "text", text: report.text }],
+				details: report.details,
+			};
+		},
+	});
+
+	pi.registerTool(checkUsageTool);
 
 	pi.registerCommand("usage", {
 		description: "Show live Codex & Antigravity quota, local Gemini usage, and session cache hit rate",
@@ -799,6 +1065,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", (_event, ctx) => {
+		cancelBackgroundWork();
 		void refreshFooterQuotas(ctx, false);
 	});
 
@@ -815,6 +1082,16 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("agent_settled", (_event, ctx) => {
 		void refreshFooterQuotas(ctx, false);
+	});
+
+	pi.on("session_shutdown", () => {
+		cancelBackgroundWork();
+		codexCache = null;
+		codexInFlight = null;
+		agyCache = null;
+		agyTierCache = null;
+		agyInFlight = null;
+		parsedFileCache.clear();
 	});
 
 	pi.on("after_provider_response", (event, ctx) => {

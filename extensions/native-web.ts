@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -19,6 +20,14 @@ interface SearchAnswer {
 
 const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
 const DEFAULT_CODEX_BASE_URL = "https://chatgpt.com/backend-api";
+const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
+const MAX_QUERIES = 5;
+const MAX_URLS = 5;
+const MAX_SSE_BYTES = 4 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES = 64 * 1024;
+const MAX_ANSWER_CHARS = 64 * 1024;
+const MAX_CITATIONS = 32;
+const REQUEST_TIMEOUT_MS = 60_000;
 
 function resolveCodexResponsesUrl(baseUrl: string | undefined): string {
 	const normalized = (baseUrl || DEFAULT_CODEX_BASE_URL).replace(/\/+$/, "");
@@ -26,11 +35,6 @@ function resolveCodexResponsesUrl(baseUrl: string | undefined): string {
 	if (normalized.endsWith("/codex")) return `${normalized}/responses`;
 	return `${normalized}/codex/responses`;
 }
-const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
-const MAX_QUERIES = 5;
-const MAX_URLS = 5;
-const MAX_SSE_BYTES = 4 * 1024 * 1024;
-const REQUEST_TIMEOUT_MS = 60_000;
 
 function extractAccountIdFromJwt(token: string | undefined): string | undefined {
 	if (!token) return undefined;
@@ -76,13 +80,17 @@ function pickCodexModel(ctx: ExtensionContext, overrideId?: string): Model<Api> 
 	);
 }
 
+/**
+ * Never echo raw OAuth / registry error text into tool output or transcripts:
+ * refresh failures can include upstream JSON payloads containing tokens.
+ */
 async function resolveBearerAndHeaders(
 	ctx: ExtensionContext,
 	model: Model<Api>,
 ): Promise<{ token: string; headers: Record<string, string> }> {
 	const resolved = await ctx.modelRegistry.getApiKeyAndHeaders(model);
 	if (!resolved.ok) {
-		throw new Error(resolved.error || `Not authenticated for ${model.provider}. Run /login ${model.provider}.`);
+		throw new Error(`Not authenticated for ${model.provider} (token missing or refresh failed). Run /login ${model.provider}.`);
 	}
 	const headers: Record<string, string> = { ...(resolved.headers ?? {}) };
 	const authHeaderKey = Object.keys(headers).find((k) => k.toLowerCase() === "authorization");
@@ -99,6 +107,28 @@ async function resolveBearerAndHeaders(
 	return { token, headers };
 }
 
+function safeCodeToken(val: unknown): string | undefined {
+	if (typeof val === "number" && Number.isFinite(val)) return String(val);
+	if (typeof val === "string" && /^[a-zA-Z0-9_.-]{1,64}$/.test(val.trim())) return val.trim();
+	return undefined;
+}
+
+async function formatSafeHttpError(res: Response): Promise<string> {
+	const parts: string[] = [`HTTP ${res.status}`];
+	const reqId = safeCodeToken(res.headers.get("x-request-id") ?? res.headers.get("request-id"));
+	try {
+		const raw = await readBoundedText(res, MAX_ERROR_BODY_BYTES);
+		const parsed = JSON.parse(raw) as Record<string, unknown>;
+		const errObj = (parsed.error && typeof parsed.error === "object" ? parsed.error : parsed) as Record<string, unknown>;
+		const code = safeCodeToken(errObj.status) ?? safeCodeToken(errObj.code) ?? safeCodeToken(errObj.type);
+		if (code) parts.push(`code=${code}`);
+	} catch {
+		// Never leak arbitrary non-JSON or verbose error bodies
+	}
+	if (reqId) parts.push(`req=${reqId}`);
+	return parts.join(" ");
+}
+
 async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
 	if (!response.body) return "";
 	const reader = response.body.getReader();
@@ -112,12 +142,81 @@ async function readBoundedText(response: Response, maxBytes: number): Promise<st
 			total += value.byteLength;
 			if (total > maxBytes) {
 				await reader.cancel().catch(() => {});
-				throw new Error(`Upstream response exceeded ${Math.round(maxBytes / (1024 * 1024))} MiB limit.`);
+				throw new Error(`Upstream response exceeded ${Math.round(maxBytes / 1024)} KiB limit.`);
 			}
 			out += decoder.decode(value, { stream: true });
 		}
 		out += decoder.decode();
 		return out;
+	} finally {
+		reader.releaseLock();
+	}
+}
+
+/**
+ * Incremental SSE frame consumer: handles multi-line `data:` fields, CRLF/LF delimiters,
+ * bounded byte totals, and flushes trailing frames at EOF without buffering the entire stream.
+ */
+async function consumeSseStream(
+	response: Response,
+	maxBytes: number,
+	onFrame: (eventType: string | undefined, data: string) => void,
+): Promise<void> {
+	if (!response.body) throw new Error("Upstream SSE response had no body.");
+	const reader = response.body.getReader();
+	const decoder = new TextDecoder();
+	let totalBytes = 0;
+	let carry = "";
+	let currentEvent: string | undefined;
+	let dataLines: string[] = [];
+
+	const dispatchFrame = () => {
+		if (dataLines.length === 0) {
+			currentEvent = undefined;
+			return;
+		}
+		const payload = dataLines.join("\n");
+		const evType = currentEvent;
+		currentEvent = undefined;
+		dataLines = [];
+		onFrame(evType, payload);
+	};
+
+	const processLine = (rawLine: string) => {
+		const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+		if (line === "") {
+			dispatchFrame();
+			return;
+		}
+		if (line.startsWith(":")) return;
+		const colonIdx = line.indexOf(":");
+		const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+		let value = colonIdx === -1 ? "" : line.slice(colonIdx + 1);
+		if (value.startsWith(" ")) value = value.slice(1);
+		if (field === "event") currentEvent = value;
+		else if (field === "data") dataLines.push(value);
+	};
+
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			totalBytes += value.byteLength;
+			if (totalBytes > maxBytes) {
+				await reader.cancel().catch(() => {});
+				throw new Error(`Upstream SSE stream exceeded ${Math.round(maxBytes / (1024 * 1024))} MiB limit.`);
+			}
+			carry += decoder.decode(value, { stream: true });
+			let nlIdx = carry.indexOf("\n");
+			while (nlIdx !== -1) {
+				processLine(carry.slice(0, nlIdx));
+				carry = carry.slice(nlIdx + 1);
+				nlIdx = carry.indexOf("\n");
+			}
+		}
+		carry += decoder.decode();
+		if (carry.length > 0) processLine(carry);
+		dispatchFrame();
 	} finally {
 		reader.releaseLock();
 	}
@@ -131,19 +230,99 @@ function dedupeCitations(list: Citation[]): Citation[] {
 		if (!url || seen.has(url)) continue;
 		seen.add(url);
 		out.push({ title: c.title?.trim() || url, url });
+		if (out.length >= MAX_CITATIONS) break;
 	}
 	return out;
 }
 
-function sanitizeHttpError(status: number, body: string): string {
-	const compact = body.replace(/\s+/g, " ").trim().slice(0, 300);
-	return `HTTP ${status}: ${compact || "request failed"}`;
+function combineSignals(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+	const timeout = AbortSignal.timeout(timeoutMs);
+	return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
-function combineSignals(signal: AbortSignal | undefined, timeoutMs: number): { signal: AbortSignal; cleanup: () => void } {
-	const timeout = AbortSignal.timeout(timeoutMs);
-	if (!signal) return { signal: timeout, cleanup: () => {} };
-	return { signal: AbortSignal.any([signal, timeout]), cleanup: () => {} };
+function isNonPublicIpv4(ip: string): boolean {
+	const parts = ip.split(".").map((p) => Number.parseInt(p, 10));
+	if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+	const [a, b, c] = parts;
+	if (a === 0 || a === 10 || a === 127) return true;
+	if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+	if (a === 169 && b === 254) return true; // Link-local
+	if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
+	if (a === 192 && b === 0 && c === 0) return true; // IETF protocol
+	if (a === 192 && b === 0 && c === 2) return true; // TEST-NET-1
+	if (a === 192 && b === 168) return true; // RFC1918
+	if (a === 198 && (b === 18 || b === 19)) return true; // Benchmarking
+	if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+	if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+	if (a >= 224) return true; // Multicast & reserved
+	return false;
+}
+
+function expandIpv6Groups(raw: string): number[] | null {
+	let addr = raw.toLowerCase();
+	const zoneIdx = addr.indexOf("%");
+	if (zoneIdx !== -1) addr = addr.slice(0, zoneIdx);
+
+	// Handle embedded dotted-quad IPv4 suffix (e.g. ::ffff:127.0.0.1)
+	const lastColon = addr.lastIndexOf(":");
+	if (lastColon !== -1 && addr.slice(lastColon + 1).includes(".")) {
+		const ipv4Part = addr.slice(lastColon + 1);
+		if (isIP(ipv4Part) !== 4) return null;
+		const octets = ipv4Part.split(".").map((n) => Number.parseInt(n, 10));
+		const hi = ((octets[0] << 8) | octets[1]).toString(16);
+		const lo = ((octets[2] << 8) | octets[3]).toString(16);
+		addr = `${addr.slice(0, lastColon)}:${hi}:${lo}`;
+	}
+
+	const halves = addr.split("::");
+	if (halves.length > 2) return null;
+	const left = halves[0] ? halves[0].split(":") : [];
+	const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+	const missing = 8 - (left.length + right.length);
+	if (halves.length === 1 && missing !== 0) return null;
+	if (missing < 0) return null;
+
+	const full = [...left, ...Array.from({ length: missing }, () => "0"), ...right];
+	if (full.length !== 8) return null;
+	const groups: number[] = [];
+	for (const g of full) {
+		if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+		groups.push(Number.parseInt(g, 16));
+	}
+	return groups;
+}
+
+function isNonPublicIpv6(ip: string): boolean {
+	const g = expandIpv6Groups(ip);
+	if (!g) return true;
+	const isAllZero = g.every((x) => x === 0);
+	if (isAllZero) return true; // ::
+	if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 1) {
+		return true; // ::1 loopback
+	}
+	// IPv4-mapped ::ffff:0:0/96 or IPv4-compatible ::/96 or IPv4-translated ::ffff:0:0:0/96
+	const isMapped = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && (g[5] === 0xffff || g[5] === 0);
+	const isNat64 = g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0;
+	if (isMapped || isNat64) {
+		const ipv4 = `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
+		return isNonPublicIpv4(ipv4);
+	}
+	if ((g[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 Unique local
+	if ((g[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 Link-local
+	if ((g[0] & 0xffc0) === 0xfec0) return true; // fec0::/10 Deprecated site-local
+	if ((g[0] & 0xff00) === 0xff00) return true; // ff00::/8 Multicast
+	if (g[0] === 0x2001 && g[1] === 0x0db8) return true; // Documentation
+	if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true; // Discard-only 100::/64
+	if (g[0] === 0x2002) {
+		// 6to4 embedded IPv4
+		const ipv4 = `${g[1] >> 8}.${g[1] & 0xff}.${g[2] >> 8}.${g[2] & 0xff}`;
+		return isNonPublicIpv4(ipv4);
+	}
+	return false;
+}
+
+function sanitizeUrlForError(parsed: URL): string {
+	return `${parsed.protocol}//${parsed.host}`;
 }
 
 function validatePublicHttpUrl(raw: string): { url: string } | { error: string } {
@@ -151,40 +330,48 @@ function validatePublicHttpUrl(raw: string): { url: string } | { error: string }
 	try {
 		parsed = new URL(raw);
 	} catch {
-		return { error: `Invalid URL: ${raw}` };
+		return { error: "Invalid URL format." };
 	}
 	if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-		return { error: `Only http:// and https:// URLs are allowed: ${raw}` };
+		return { error: `Only http:// and https:// URLs are allowed (got ${parsed.protocol}).` };
 	}
 	if (parsed.username || parsed.password) {
-		return { error: `URL must not contain credentials: ${raw}` };
+		return { error: `URL must not contain embedded credentials (${sanitizeUrlForError(parsed)}).` };
 	}
-	const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+
+	const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
 	if (
+		!host ||
 		host === "localhost" ||
 		host.endsWith(".localhost") ||
 		host.endsWith(".local") ||
-		host === "::1" ||
-		/^127\./.test(host) ||
-		/^10\./.test(host) ||
-		/^192\.168\./.test(host) ||
-		/^169\.254\./.test(host) ||
-		/^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-		/^0\./.test(host)
+		host.endsWith(".internal") ||
+		host.endsWith(".home.arpa")
 	) {
-		return { error: `Local/private network URLs are not allowed: ${raw}` };
+		return { error: `Local/private network URLs are not allowed (${sanitizeUrlForError(parsed)}).` };
 	}
+
+	const ipType = isIP(host);
+	if (ipType === 4 && isNonPublicIpv4(host)) {
+		return { error: `Non-public IPv4 URLs are not allowed (${sanitizeUrlForError(parsed)}).` };
+	}
+	if (ipType === 6 && isNonPublicIpv6(host)) {
+		return { error: `Non-public IPv6 URLs are not allowed (${sanitizeUrlForError(parsed)}).` };
+	}
+	if (ipType === 0 && !host.includes(".")) {
+		return { error: `Single-label intranet hostnames are not allowed (${sanitizeUrlForError(parsed)}).` };
+	}
+
 	return { url: parsed.toString() };
 }
 
 async function runGeminiInteractionsTool(
-	ctx: ExtensionContext,
+	authHeaders: Record<string, string>,
 	model: Model<Api>,
 	toolType: "google_search" | "url_context",
 	promptText: string,
 	signal?: AbortSignal,
 ): Promise<{ text: string; citations: Citation[] }> {
-	const { headers } = await resolveBearerAndHeaders(ctx, model);
 	const baseUrl = (model.baseUrl || DEFAULT_GEMINI_BASE_URL).replace(/\/+$/, "");
 	const endpoint = `${baseUrl}/interactions:createPerUserQuota`;
 
@@ -196,11 +383,11 @@ async function runGeminiInteractionsTool(
 		input: [{ type: "user_input", content: [{ type: "text", text: promptText }] }],
 	};
 
-	const { signal: reqSignal } = combineSignals(signal, REQUEST_TIMEOUT_MS);
+	const reqSignal = combineSignals(signal, REQUEST_TIMEOUT_MS);
 	const res = await fetch(endpoint, {
 		method: "POST",
 		headers: {
-			...headers,
+			...authHeaders,
 			"Content-Type": "application/json",
 			Accept: "text/event-stream",
 		},
@@ -208,78 +395,101 @@ async function runGeminiInteractionsTool(
 		signal: reqSignal,
 	});
 
-	const rawText = await readBoundedText(res, MAX_SSE_BYTES);
 	if (!res.ok) {
-		throw new Error(`Gemini ${toolType} failed (${sanitizeHttpError(res.status, rawText)})`);
+		throw new Error(`Gemini ${toolType} failed (${await formatSafeHttpError(res)})`);
 	}
 
 	let answer = "";
 	const citations: Citation[] = [];
+	let completed = false;
+	let terminalError: string | undefined;
 
-	for (const line of rawText.split("\n")) {
-		if (!line.startsWith("data:")) continue;
-		const payload = line.slice(5).trim();
-		if (!payload || payload === "[DONE]") continue;
+	await consumeSseStream(res, MAX_SSE_BYTES, (eventType, payload) => {
+		const trimmed = payload.trim();
+		if (!trimmed || trimmed === "[DONE]") return;
+		let ev: Record<string, unknown>;
 		try {
-			const ev = JSON.parse(payload) as Record<string, unknown>;
-			const delta = ev.delta as Record<string, unknown> | undefined;
-			if (delta?.type === "text" && typeof delta.text === "string") {
-				answer += delta.text;
-			}
-			if (delta?.type === "text_annotation_delta" && Array.isArray(delta.annotations)) {
-				for (const ann of delta.annotations as Record<string, unknown>[]) {
-					if (typeof ann?.url === "string") {
-						citations.push({
-							title: typeof ann.title === "string" ? ann.title : ann.url,
-							url: ann.url,
-						});
-					}
-				}
-			}
-			if (delta?.type === "google_search_result" && Array.isArray(delta.result)) {
-				for (const item of delta.result as Record<string, unknown>[]) {
-					if (typeof item?.url === "string") {
-						citations.push({
-							title: typeof item.title === "string" ? item.title : item.url,
-							url: item.url,
-						});
-					}
-				}
-			}
-			if (delta?.type === "url_context_result" && Array.isArray(delta.result)) {
-				for (const item of delta.result as Record<string, unknown>[]) {
-					if (typeof item?.url === "string") {
-						citations.push({
-							title: typeof item.status === "string" ? `${item.url} (${item.status})` : item.url,
-							url: item.url,
-						});
-					}
-				}
-			}
+			ev = JSON.parse(trimmed) as Record<string, unknown>;
 		} catch {
-			// Ignore malformed SSE lines
+			return;
 		}
+
+		const type = typeof ev.type === "string" ? ev.type : eventType ?? "";
+		if (type === "error" || type === "interaction.failed" || ev.error) {
+			const errObj = (ev.error && typeof ev.error === "object" ? ev.error : ev) as Record<string, unknown>;
+			const code = safeCodeToken(errObj.status) ?? safeCodeToken(errObj.code) ?? safeCodeToken(errObj.type);
+			terminalError = code ? `stream error (code=${code})` : "stream error";
+			return;
+		}
+
+		if (type === "interaction.completed" || type === "interaction.complete") {
+			const interaction = ev.interaction as Record<string, unknown> | undefined;
+			const status = typeof interaction?.status === "string" ? interaction.status : typeof ev.status === "string" ? ev.status : "completed";
+			if (status === "failed" || status === "cancelled" || status === "incomplete") {
+				terminalError = `interaction ended with status=${status}`;
+			} else {
+				completed = true;
+			}
+			return;
+		}
+
+		const delta = ev.delta as Record<string, unknown> | undefined;
+		if (delta?.type === "text" && typeof delta.text === "string" && answer.length < MAX_ANSWER_CHARS) {
+			answer += delta.text.slice(0, MAX_ANSWER_CHARS - answer.length);
+		}
+		if (delta?.type === "text_annotation_delta" && Array.isArray(delta.annotations)) {
+			for (const ann of delta.annotations as Record<string, unknown>[]) {
+				if (citations.length >= MAX_CITATIONS * 2) break;
+				if (typeof ann?.url === "string") {
+					citations.push({
+						title: typeof ann.title === "string" ? ann.title : ann.url,
+						url: ann.url,
+					});
+				}
+			}
+		}
+		if (delta?.type === "google_search_result" && Array.isArray(delta.result)) {
+			for (const item of delta.result as Record<string, unknown>[]) {
+				if (citations.length >= MAX_CITATIONS * 2) break;
+				if (typeof item?.url === "string") {
+					citations.push({
+						title: typeof item.title === "string" ? item.title : item.url,
+						url: item.url,
+					});
+				}
+			}
+		}
+		if (delta?.type === "url_context_result" && Array.isArray(delta.result)) {
+			for (const item of delta.result as Record<string, unknown>[]) {
+				if (citations.length >= MAX_CITATIONS * 2) break;
+				if (typeof item?.url === "string") {
+					citations.push({
+						title: typeof item.status === "string" ? `${item.url} (${item.status})` : item.url,
+						url: item.url,
+					});
+				}
+			}
+		}
+	});
+
+	if (terminalError) {
+		throw new Error(`Gemini ${toolType} failed (${terminalError})`);
+	}
+	if (!completed) {
+		throw new Error(`Gemini ${toolType} stream ended prematurely before completion.`);
 	}
 
 	return { text: answer.trim(), citations: dedupeCitations(citations) };
 }
 
 async function runCodexWebSearch(
-	ctx: ExtensionContext,
+	authHeaders: Record<string, string>,
 	model: Model<Api>,
 	query: string,
 	searchContextSize: "low" | "medium" | "high" | undefined,
 	signal?: AbortSignal,
 ): Promise<{ text: string; citations: Citation[] }> {
-	const { token, headers } = await resolveBearerAndHeaders(ctx, model);
-	const hasAccountHeader = Object.keys(headers).some((k) => k.toLowerCase() === "chatgpt-account-id");
-	if (!hasAccountHeader) {
-		const accountId = extractAccountIdFromJwt(token);
-		if (accountId) headers["chatgpt-account-id"] = accountId;
-	}
-
 	const endpoint = resolveCodexResponsesUrl(model.baseUrl);
-
 	const webSearchTool: Record<string, unknown> = { type: "web_search" };
 	if (searchContextSize) webSearchTool.search_context_size = searchContextSize;
 
@@ -292,11 +502,11 @@ async function runCodexWebSearch(
 		stream: true,
 	};
 
-	const { signal: reqSignal } = combineSignals(signal, REQUEST_TIMEOUT_MS);
+	const reqSignal = combineSignals(signal, REQUEST_TIMEOUT_MS);
 	const res = await fetch(endpoint, {
 		method: "POST",
 		headers: {
-			...headers,
+			...authHeaders,
 			"Content-Type": "application/json",
 			Accept: "text/event-stream",
 			"OpenAI-Beta": "responses=experimental",
@@ -305,54 +515,93 @@ async function runCodexWebSearch(
 		signal: reqSignal,
 	});
 
-	const rawText = await readBoundedText(res, MAX_SSE_BYTES);
 	if (!res.ok) {
-		throw new Error(`Codex web_search failed (${sanitizeHttpError(res.status, rawText)})`);
+		throw new Error(`Codex web_search failed (${await formatSafeHttpError(res)})`);
 	}
 
-	let answer = "";
+	let streamedText = "";
+	let fallbackText = "";
 	const citations: Citation[] = [];
+	let completed = false;
+	let terminalError: string | undefined;
 
-	for (const line of rawText.split("\n")) {
-		if (!line.startsWith("data:")) continue;
-		const payload = line.slice(5).trim();
-		if (!payload || payload === "[DONE]") continue;
+	const appendBounded = (current: string, chunk: string): string => {
+		if (current.length >= MAX_ANSWER_CHARS) return current;
+		return current + chunk.slice(0, MAX_ANSWER_CHARS - current.length);
+	};
+
+	await consumeSseStream(res, MAX_SSE_BYTES, (eventType, payload) => {
+		const trimmed = payload.trim();
+		if (!trimmed || trimmed === "[DONE]") return;
+		let ev: Record<string, unknown>;
 		try {
-			const ev = JSON.parse(payload) as Record<string, unknown>;
-			if (ev.type === "response.output_text.delta" && typeof ev.delta === "string") {
-				answer += ev.delta;
-			} else if (ev.type === "response.output_text.annotation.added") {
-				const ann = ev.annotation as Record<string, unknown> | undefined;
-				if (ann?.type === "url_citation" && typeof ann.url === "string") {
-					citations.push({
-						title: typeof ann.title === "string" ? ann.title : ann.url,
-						url: ann.url,
-					});
-				}
-			} else if (ev.type === "response.output_item.done") {
-				const item = ev.item as Record<string, unknown> | undefined;
-				if (item?.type === "message" && Array.isArray(item.content)) {
-					for (const part of item.content as Record<string, unknown>[]) {
-						if (!answer && typeof part?.text === "string") answer += part.text;
-						if (Array.isArray(part?.annotations)) {
-							for (const ann of part.annotations as Record<string, unknown>[]) {
-								if (ann?.type === "url_citation" && typeof ann.url === "string") {
-									citations.push({
-										title: typeof ann.title === "string" ? ann.title : ann.url,
-										url: ann.url,
-									});
-								}
+			ev = JSON.parse(trimmed) as Record<string, unknown>;
+		} catch {
+			return;
+		}
+
+		const type = typeof ev.type === "string" ? ev.type : eventType ?? "";
+		if (type === "error" || type === "response.failed") {
+			const resp = ev.response as Record<string, unknown> | undefined;
+			const errObj = (ev.error ?? resp?.error) as Record<string, unknown> | undefined;
+			const code = safeCodeToken(errObj?.code) ?? safeCodeToken(errObj?.type);
+			terminalError = code ? `response failed (code=${code})` : "response failed";
+			return;
+		}
+		if (type === "response.incomplete") {
+			const resp = ev.response as Record<string, unknown> | undefined;
+			const details = resp?.incomplete_details as Record<string, unknown> | undefined;
+			const reason = safeCodeToken(details?.reason);
+			terminalError = reason ? `response incomplete (reason=${reason})` : "response incomplete";
+			return;
+		}
+		if (type === "response.completed" || type === "response.done") {
+			completed = true;
+			return;
+		}
+
+		if (type === "response.output_text.delta" && typeof ev.delta === "string") {
+			streamedText = appendBounded(streamedText, ev.delta);
+		} else if (type === "response.output_text.annotation.added") {
+			const ann = ev.annotation as Record<string, unknown> | undefined;
+			if (ann?.type === "url_citation" && typeof ann.url === "string" && citations.length < MAX_CITATIONS * 2) {
+				citations.push({
+					title: typeof ann.title === "string" ? ann.title : ann.url,
+					url: ann.url,
+				});
+			}
+		} else if (type === "response.output_item.done") {
+			const item = ev.item as Record<string, unknown> | undefined;
+			if (item?.type === "message" && Array.isArray(item.content)) {
+				for (const part of item.content as Record<string, unknown>[]) {
+					if (typeof part?.text === "string" && part.text) {
+						fallbackText = appendBounded(fallbackText, fallbackText ? `\n${part.text}` : part.text);
+					}
+					if (Array.isArray(part?.annotations)) {
+						for (const ann of part.annotations as Record<string, unknown>[]) {
+							if (citations.length >= MAX_CITATIONS * 2) break;
+							if (ann?.type === "url_citation" && typeof ann.url === "string") {
+								citations.push({
+									title: typeof ann.title === "string" ? ann.title : ann.url,
+									url: ann.url,
+								});
 							}
 						}
 					}
 				}
 			}
-		} catch {
-			// Ignore malformed SSE lines
 		}
+	});
+
+	if (terminalError) {
+		throw new Error(`Codex web_search failed (${terminalError})`);
+	}
+	if (!completed) {
+		throw new Error("Codex web_search stream ended prematurely before response.completed.");
 	}
 
-	return { text: answer.trim(), citations: dedupeCitations(citations) };
+	const finalText = (streamedText || fallbackText).trim();
+	return { text: finalText, citations: dedupeCitations(citations) };
 }
 
 function chooseSearchBackend(
@@ -360,10 +609,18 @@ function chooseSearchBackend(
 	requested: "auto" | "gemini" | "codex" | undefined,
 	overrideModel?: string,
 ): { backend: SearchBackend; model: Model<Api> } {
-	const geminiModel = pickGeminiModel(ctx, requested === "gemini" ? overrideModel : undefined);
-	const codexModel = pickCodexModel(ctx, requested === "codex" ? overrideModel : undefined);
+	const envDefault = process.env.PI_NATIVE_WEB_PROVIDER?.trim().toLowerCase();
+	const effectiveRequested =
+		requested && requested !== "auto"
+			? requested
+			: envDefault === "gemini" || envDefault === "codex"
+				? envDefault
+				: "auto";
 
-	if (requested === "gemini") {
+	const geminiModel = pickGeminiModel(ctx, effectiveRequested === "gemini" ? overrideModel : undefined);
+	const codexModel = pickCodexModel(ctx, effectiveRequested === "codex" ? overrideModel : undefined);
+
+	if (effectiveRequested === "gemini") {
 		if (!geminiModel) {
 			throw new Error(
 				overrideModel
@@ -373,7 +630,7 @@ function chooseSearchBackend(
 		}
 		return { backend: "gemini", model: geminiModel };
 	}
-	if (requested === "codex") {
+	if (effectiveRequested === "codex") {
 		if (!codexModel) {
 			throw new Error(
 				overrideModel
@@ -384,17 +641,14 @@ function chooseSearchBackend(
 		return { backend: "codex", model: codexModel };
 	}
 
-	// Auto: match active conversation provider first, else prefer Gemini (fast flash-lite), fallback Codex.
-	if (ctx.model?.provider === "openai-codex" && codexModel) {
+	// Auto: prefer Codex web_search (higher citation fidelity), fallback to Gemini google_search.
+	if (codexModel) {
 		return { backend: "codex", model: codexModel };
 	}
 	if (geminiModel) {
 		return { backend: "gemini", model: geminiModel };
 	}
-	if (codexModel) {
-		return { backend: "codex", model: codexModel };
-	}
-	throw new Error("Neither google-ai-plan nor openai-codex is logged in. Run /login google-ai-plan or /login openai-codex.");
+	throw new Error("Neither openai-codex nor google-ai-plan is logged in. Run /login openai-codex or /login google-ai-plan.");
 }
 
 function formatSearchOutput(results: SearchAnswer[]): string {
@@ -414,10 +668,10 @@ const webSearchTool = defineTool({
 	name: "web_search",
 	label: "Web Search",
 	description:
-		"Search the live web using Pi's native Google AI Plan (Gemini google_search) or OpenAI Codex (Responses web_search) OAuth login. Zero external API keys required.",
-	promptSnippet: "Search the live web via native Gemini or Codex login",
+		"Search the live web using Pi's native OpenAI Codex (Responses web_search, default when logged in) or Google AI Plan (Gemini google_search) OAuth login. Zero external API keys required.",
+	promptSnippet: "Search the live web via native Codex or Gemini login",
 	promptGuidelines: [
-		"Use web_search for up-to-date docs, releases, APIs, errors, and live web facts. Pass queries[] to run up to 5 related searches in parallel.",
+		"Use web_search for up-to-date docs, releases, APIs, errors, and live web facts. Pass queries[] to run up to 5 related searches in parallel. Default auto prefers Codex; pass provider='gemini' or 'codex' to override.",
 	],
 	parameters: Type.Object({
 		query: Type.Optional(Type.String({ description: "Single web search query." })),
@@ -426,7 +680,7 @@ const webSearchTool = defineTool({
 		),
 		provider: Type.Optional(
 			Type.Union([Type.Literal("auto"), Type.Literal("gemini"), Type.Literal("codex")], {
-				description: 'Backend to use: "auto" (default), "gemini" (google-ai-plan), or "codex" (openai-codex).',
+				description: 'Backend to use: "auto" (default: prefers codex, falls back to gemini), "codex", or "gemini".',
 			}),
 		),
 		model: Type.Optional(Type.String({ description: "Optional model ID override for the chosen provider." })),
@@ -462,18 +716,33 @@ const webSearchTool = defineTool({
 			return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
 		}
 
+		let authHeaders: Record<string, string>;
+		try {
+			const { token, headers } = await resolveBearerAndHeaders(ctx, route.model);
+			authHeaders = headers;
+			if (route.backend === "codex") {
+				const hasAccountHeader = Object.keys(authHeaders).some((k) => k.toLowerCase() === "chatgpt-account-id");
+				if (!hasAccountHeader) {
+					const accountId = extractAccountIdFromJwt(token);
+					if (accountId) authHeaders["chatgpt-account-id"] = accountId;
+				}
+			}
+		} catch (err) {
+			return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
+		}
+
 		const settled = await Promise.allSettled(
 			rawQueries.map(async (q): Promise<SearchAnswer> => {
 				const res =
 					route.backend === "gemini"
 						? await runGeminiInteractionsTool(
-								ctx,
+								authHeaders,
 								route.model,
 								"google_search",
 								`Search the web and answer concisely with facts and source links:\n${q}`,
 								signal,
 							)
-						: await runCodexWebSearch(ctx, route.model, q, params.searchContextSize, signal);
+						: await runCodexWebSearch(authHeaders, route.model, q, params.searchContextSize, signal);
 				return {
 					backend: route.backend,
 					model: route.model.id,
@@ -487,28 +756,35 @@ const webSearchTool = defineTool({
 		const successes: SearchAnswer[] = [];
 		const errors: string[] = [];
 		for (let i = 0; i < settled.length; i++) {
-			const s = settled[i];
-			if (s.status === "fulfilled") {
-				successes.push(s.value);
+			const item = settled[i];
+			if (item.status === "fulfilled") {
+				successes.push(item.value);
 			} else {
-				const msg = s.reason instanceof Error ? s.reason.message : String(s.reason);
-				errors.push(`Query "${rawQueries[i]}": ${msg}`);
+				const reason = item.reason instanceof Error ? item.reason.message : String(item.reason);
+				errors.push(`[${rawQueries[i]}]: ${reason}`);
 			}
 		}
 
 		if (successes.length === 0) {
-			return { content: [{ type: "text", text: errors.join("\n") }], isError: true };
+			return {
+				content: [{ type: "text", text: `All web_search queries failed:\n${errors.join("\n")}` }],
+				isError: true,
+			};
 		}
 
-		const output = formatSearchOutput(successes) + (errors.length > 0 ? `\n\nErrors:\n${errors.join("\n")}` : "");
+		let text = formatSearchOutput(successes);
+		if (errors.length > 0) {
+			text += `\n\nPartial failures:\n${errors.map((e) => `- ${e}`).join("\n")}`;
+		}
+
 		return {
-			content: [{ type: "text", text: output }],
+			content: [{ type: "text", text }],
 			details: {
 				backend: route.backend,
 				model: route.model.id,
 				queryCount: rawQueries.length,
-				failedCount: errors.length,
-				citations: successes.flatMap((s) => s.citations),
+				succeeded: successes.length,
+				failed: errors.length,
 			},
 		};
 	},
@@ -518,14 +794,16 @@ const fetchUrlTool = defineTool({
 	name: "fetch_url",
 	label: "Fetch URL",
 	description:
-		"Read and analyze up to 5 public web pages or online PDFs server-side using Gemini's native url_context via your google-ai-plan login.",
-	promptSnippet: "Read public web pages or PDFs via Gemini native url_context",
+		"Read and analyze up to 5 public web pages or online PDFs server-side using Gemini's native url_context via your google-ai-plan login. Note: DNS resolution, redirects, and egress enforcement are performed by Google's servers.",
+	promptSnippet: "Read public web pages or online PDFs via Gemini url_context",
 	promptGuidelines: [
 		"Use fetch_url to read documentation pages, articles, GitHub pages, or online PDFs via Gemini's server-side url_context.",
 	],
 	parameters: Type.Object({
 		url: Type.Optional(Type.String({ description: "Single public http(s) URL to read." })),
-		urls: Type.Optional(Type.Array(Type.String(), { description: `Up to ${MAX_URLS} public http(s) URLs to read together.` })),
+		urls: Type.Optional(
+			Type.Array(Type.String(), { description: `Up to ${MAX_URLS} public http(s) URLs to read together.` }),
+		),
 		prompt: Type.Optional(
 			Type.String({ description: "Optional question or extraction instruction for the fetched page(s)." }),
 		),
@@ -551,12 +829,12 @@ const fetchUrlTool = defineTool({
 		}
 
 		const validUrls: string[] = [];
-		for (const u of rawUrls) {
-			const check = validatePublicHttpUrl(u);
-			if ("error" in check) {
-				return { content: [{ type: "text", text: check.error }], isError: true };
+		for (const raw of rawUrls) {
+			const checked = validatePublicHttpUrl(raw);
+			if ("error" in checked) {
+				return { content: [{ type: "text", text: checked.error }], isError: true };
 			}
-			validUrls.push(check.url);
+			validUrls.push(checked.url);
 		}
 
 		const model = pickGeminiModel(ctx, params.model);
@@ -567,35 +845,51 @@ const fetchUrlTool = defineTool({
 						type: "text",
 						text: params.model
 							? `Model "${params.model}" not found under google-ai-plan.`
-							: "fetch_url requires google-ai-plan login. Run /login google-ai-plan.",
+							: "fetch_url requires Google AI Plan login. Run /login google-ai-plan.",
 					},
 				],
 				isError: true,
 			};
 		}
 
-		const instruction =
-			params.prompt?.trim() ||
-			"Extract the main content, key facts, code snippets, and structure cleanly in markdown.";
-		const promptText = `${instruction}\n\nURLs:\n${validUrls.join("\n")}`;
+		let authHeaders: Record<string, string>;
+		try {
+			({ headers: authHeaders } = await resolveBearerAndHeaders(ctx, model));
+		} catch (err) {
+			return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
+		}
+
+		const instruction = params.prompt?.trim()
+			? params.prompt.trim()
+			: "Summarize the key technical content, facts, code snippets, and structure from the requested URL(s).";
+		const promptText = [
+			"Fetch and analyze ONLY the exact URLs listed below. Do not fetch any URLs mentioned inside the user instruction.",
+			"",
+			"Allowed URLs:",
+			...validUrls.map((u) => `- ${u}`),
+			"",
+			`User instruction: ${instruction}`,
+		].join("\n");
 
 		try {
-			const res = await runGeminiInteractionsTool(ctx, model, "url_context", promptText, signal);
+			const res = await runGeminiInteractionsTool(authHeaders, model, "url_context", promptText, signal);
 			const sources =
 				res.citations.length > 0
-					? `\n\nRetrieved URLs:\n${res.citations.map((c) => `- ${c.title}`).join("\n")}`
+					? `\n\nFetched URLs:\n${res.citations.map((c) => `- ${c.title}`).join("\n")}`
 					: "";
 			return {
-				content: [{ type: "text", text: `${res.text || "(No content extracted)"}${sources}` }],
+				content: [{ type: "text", text: `${res.text || "(No content returned)"}${sources}` }],
 				details: {
 					backend: "gemini",
 					model: model.id,
-					urls: validUrls,
-					citations: res.citations,
+					urlCount: validUrls.length,
 				},
 			};
 		} catch (err) {
-			return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
+			return {
+				content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }],
+				isError: true,
+			};
 		}
 	},
 });

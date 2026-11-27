@@ -211,6 +211,13 @@ function bindAttachmentToCall(sessionId: string, ownerCallId: string, attachment
 					base64CacheBytes -= cached.bytes;
 					base64Cache.delete(id);
 				}
+				for (const [cId, idList] of calls.entries()) {
+					const idx = idList.indexOf(id);
+					if (idx !== -1) {
+						idList.splice(idx, 1);
+						if (idList.length === 0) calls.delete(cId);
+					}
+				}
 				break;
 			}
 		}
@@ -338,32 +345,92 @@ function checkModelSupport(
 	if (api === "google-generative-ai" || api === "google-vertex") {
 		const id = model?.id ?? "";
 		const major = getGeminiMajorVersion(id);
-		if (!id.toLowerCase().includes("gemini") || (major !== undefined && major < 3)) {
+		if (!id.toLowerCase().includes("gemini") || major === undefined || major < 3) {
 			return {
-				error: `Model ${model?.provider}/${id} does not support multimodal function responses (requires Gemini 3+ or google-interactions).`,
+				error: `Model ${model?.provider}/${id} does not support multimodal function responses (requires explicit Gemini 3+ model ID or google-interactions).`,
 			};
 		}
 	}
 	return { api };
 }
 
+function verifyMediaMagic(data: Buffer, mimeType: string): boolean {
+	if (data.length < 4) return false;
+	if (mimeType === "application/pdf") {
+		return data.subarray(0, 5).toString("ascii") === "%PDF-";
+	}
+	if (mimeType === "video/mp4" || mimeType === "video/quicktime" || mimeType === "video/3gpp" || mimeType === "audio/mp4") {
+		if (data.length < 8) return false;
+		const box = data.subarray(4, 8).toString("ascii");
+		return box === "ftyp" || box === "moov" || box === "mdat" || box === "wide" || box === "free";
+	}
+	if (mimeType === "video/webm" || mimeType === "audio/webm") {
+		return data[0] === 0x1a && data[1] === 0x45 && data[2] === 0xdf && data[3] === 0xa3;
+	}
+	if (mimeType === "video/x-msvideo") {
+		return data.length >= 12 && data.subarray(0, 4).toString("ascii") === "RIFF" && data.subarray(8, 12).toString("ascii") === "AVI ";
+	}
+	if (mimeType === "audio/wav") {
+		return data.length >= 12 && data.subarray(0, 4).toString("ascii") === "RIFF" && data.subarray(8, 12).toString("ascii") === "WAVE";
+	}
+	if (mimeType === "audio/aiff") {
+		if (data.length < 12 || data.subarray(0, 4).toString("ascii") !== "FORM") return false;
+		const form = data.subarray(8, 12).toString("ascii");
+		return form === "AIFF" || form === "AIFC";
+	}
+	if (mimeType === "audio/ogg" || mimeType === "audio/opus") {
+		return data.subarray(0, 4).toString("ascii") === "OggS";
+	}
+	if (mimeType === "audio/flac") {
+		return data.subarray(0, 4).toString("ascii") === "fLaC";
+	}
+	if (mimeType === "video/x-flv") {
+		return data.subarray(0, 3).toString("ascii") === "FLV";
+	}
+	if (mimeType === "video/x-ms-wmv") {
+		return data.length >= 8 && data[0] === 0x30 && data[1] === 0x26 && data[2] === 0xb2 && data[3] === 0x75 && data[4] === 0x8e && data[5] === 0x66 && data[6] === 0xcf && data[7] === 0x11;
+	}
+	if (mimeType === "audio/mpeg") {
+		if (data.subarray(0, 3).toString("ascii") === "ID3") return true;
+		return data[0] === 0xff && (data[1] & 0xe0) === 0xe0;
+	}
+	if (mimeType === "audio/aac") {
+		if (data.subarray(0, 4).toString("ascii") === "ADIF") return true;
+		if (data[0] === 0xff && (data[1] & 0xf0) === 0xf0) return true;
+		return data.length >= 8 && data.subarray(4, 8).toString("ascii") === "ftyp";
+	}
+	if (mimeType === "video/mpeg") {
+		if (data[0] === 0x00 && data[1] === 0x00 && data[2] === 0x01 && (data[3] === 0xba || data[3] === 0xb3)) return true;
+		return data[0] === 0x47;
+	}
+	return false;
+}
+
 /**
- * Open once (non-blocking to avoid FIFO hangs), verify regular file and bounds,
- * read up to maxBytes + 1 without re-opening, and return base64 + file identity.
+ * Open once (non-blocking to avoid FIFO hangs, O_NOFOLLOW by default), verify regular file,
+ * content magic bytes, and size bounds without re-opening.
  */
 async function readBoundedFile(
 	filePath: string,
 	maxBytes: number,
+	expectedMimeType: string,
 	expectedIdentity?: FileIdentity,
 ): Promise<{ base64: string; identity: FileIdentity } | { error: string }> {
-	const flags = fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0);
+	const allowSymlinks = process.env.PI_GEMINI_MEDIA_ALLOW_SYMLINKS === "1";
+	const flags =
+		fsConstants.O_RDONLY |
+		(fsConstants.O_NONBLOCK ?? 0) |
+		(!allowSymlinks && fsConstants.O_NOFOLLOW ? fsConstants.O_NOFOLLOW : 0);
 	let fh;
 	try {
 		fh = await open(filePath, flags);
 	} catch (err) {
 		const code = (err as NodeJS.ErrnoException)?.code;
 		if (code === "ENOENT") return { error: `File not found: ${sanitizeLabel(basename(filePath))}` };
-		return { error: `Cannot open ${sanitizeLabel(basename(filePath))}: ${err instanceof Error ? err.message : String(err)}` };
+		if (code === "ELOOP") {
+			return { error: `Refusing to follow symlink ${sanitizeLabel(basename(filePath))} (set PI_GEMINI_MEDIA_ALLOW_SYMLINKS=1 to allow).` };
+		}
+		return { error: `Cannot open ${sanitizeLabel(basename(filePath))} (${code ?? "IO error"}).` };
 	}
 
 	try {
@@ -400,6 +467,11 @@ async function readBoundedFile(
 		}
 
 		const data = Buffer.concat(chunks, totalRead);
+		if (!verifyMediaMagic(data, expectedMimeType)) {
+			return {
+				error: `File content of ${sanitizeLabel(basename(filePath))} does not match expected ${expectedMimeType} format.`,
+			};
+		}
 		const sha256 = createHash("sha256").update(data).digest("hex");
 		const identity: FileIdentity = {
 			dev: Number(st.dev),
@@ -432,7 +504,7 @@ async function resolveAttachmentBase64(att: TrustedAttachment): Promise<{ base64
 	if (cached) return { base64: cached };
 	if (!att.path) return { warning: `[pi-gemini-media skipped ${att.label}: missing file path]` };
 
-	const loaded = await readBoundedFile(att.path, getMaxFileBytes(), att.fileIdentity);
+	const loaded = await readBoundedFile(att.path, getMaxFileBytes(), att.mimeType, att.fileIdentity);
 	if ("error" in loaded) {
 		return { warning: `[pi-gemini-media skipped ${att.label}: ${loaded.error}]` };
 	}
@@ -849,7 +921,7 @@ const readMediaTool = defineTool({
 			}
 
 			const maxBytes = getMaxFileBytes();
-			const loaded = await readBoundedFile(absPath, maxBytes);
+			const loaded = await readBoundedFile(absPath, maxBytes, media.mimeType);
 			if ("error" in loaded) {
 				return { content: [{ type: "text", text: loaded.error }], isError: true };
 			}
@@ -926,11 +998,8 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
-	pi.on("session_before_switch", (_event, ctx) => {
-		clearSessionState(ctx.sessionManager.getSessionId());
-	});
-
-	pi.on("session_shutdown", () => {
-		clearSessionState();
+	pi.on("session_shutdown", (_event, ctx) => {
+		const sessionId = ctx?.sessionManager?.getSessionId?.();
+		if (sessionId) clearSessionState(sessionId);
 	});
 }

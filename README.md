@@ -113,7 +113,7 @@ A minimal replacement for multi-engine web plugins. Instead of juggling third-pa
 - **Backends**:
   - `gemini`: Google Interactions API with `tools: [{ type: "google_search" }]` (defaults to `gemini-3.5-flash-lite` for speed)
   - `codex`: OpenAI Codex Responses API with `tools: [{ type: "web_search" }]`
-- **Routing (`provider: "auto"`)**: Matches your active conversation provider first (`openai-codex` → Codex, `google-ai-plan` → Gemini); on any other model (e.g. DeepSeek), prefers Gemini and falls back to Codex.
+- **Routing (`provider: "auto"`)**: Prefers **Codex** (`openai-codex`) by default when logged in, falling back to **Gemini** (`google-ai-plan`). Override per call with `provider: "gemini" | "codex"` or globally via `PI_NATIVE_WEB_PROVIDER`.
 - **Batching**: Pass `queries: string[]` to execute up to **5 queries in parallel** and return grouped answers with deduplicated `Sources:` links.
 
 | Parameter | Type | Description |
@@ -144,7 +144,7 @@ Generates and edits images directly through your `openai-codex` subscription (`c
 #### Highlights
 - **Text-to-image & editing**: Supply up to **4 local reference images** (PNG/JPEG/WebP, ≤10 MiB each) to edit, restyle, or compose.
 - **Native alpha transparency**: Request `background: "transparent"` with `png` or `webp` for clean icons and cutouts.
-- **Safe file output**: Verifies real PNG/JPEG/WebP magic bytes, writes exclusively (`wx`) so existing files are never overwritten, and optionally attaches an inline preview (≤4 MiB) when the active model supports images.
+- **Safe file output**: Verifies real PNG/JPEG/WebP magic bytes, writes privately (`0600`, `O_EXCL | O_NOFOLLOW`, private cache dir) with automatic cleanup on write failure, and exposes `outputSchema` / `structuredContent` for `codemode` scripts.
 
 | Parameter | Type | Description |
 | --- | --- | --- |
@@ -201,12 +201,13 @@ All extensions work with zero config. Optional environment variables:
 | --- | --- | --- | --- |
 | `PI_GEMINI_MEDIA_MAX_MB` | `20` (hard cap `64`) | `gemini-media` | Max raw file size per inline attachment (MiB) |
 | `PI_GEMINI_MEDIA_REQUEST_MAX_MB` | `48` (Interactions) / `18` (Gemini API & Vertex) | `gemini-media` | Aggregate base64 inline media budget per request (MiB) |
-| `PI_NATIVE_IMAGE_DIR` | `<tmpdir>/pi-native-image` | `native-image` | Default output directory when `outputPath` is omitted |
+| `PI_NATIVE_WEB_PROVIDER` | `auto` (Codex first) | `native-web` | Default search backend (`codex` \| `gemini` \| `auto`) |
+| `PI_NATIVE_IMAGE_DIR` | `~/.pi/agent/cache/native-image` | `native-image` | Default private output directory when `outputPath` is omitted |
 | `PI_ANTIGRAVITY_TOKEN_FILE` | auto-discovered | `native-usage` | Optional path to an Antigravity OAuth token JSON file |
 
 ## Requirements
 
-- Pi Coding Agent `>=1.6.0`
+- Pi Coding Agent `>=1.6.1`
 - Node.js `>=22.19.0`
 - Authenticated via `/login google-ai-plan` and/or `/login openai-codex`
 

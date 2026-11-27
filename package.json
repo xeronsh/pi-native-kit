@@ -1,6 +1,6 @@
 {
   "name": "pi-native-kit",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Lean, zero-dependency native extensions for Pi Coding Agent: Gemini media (video/audio/PDF), native web search & URL reader, Codex image generation, and unified subscription usage monitor.",
   "type": "module",
   "license": "MIT",
@@ -29,7 +29,7 @@
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": ">=1.6.0",
+    "@earendil-works/pi-coding-agent": ">=1.6.1",
     "typebox": "*"
   },
   "engines": {
