@@ -1,15 +1,24 @@
 # pi-native-kit
 
-A lean, zero-dependency monorepo of **KISS native extensions** for [Pi Coding Agent](https://github.com/earendil-works/pi), powered directly by your existing Pi logins (`google-ai-plan` & `openai-codex`) — no third-party API keys, no browser cookies, no heavy dependencies.
+A lean, zero-dependency collection of **4 independent KISS extensions** for [Pi Coding Agent](https://github.com/earendil-works/pi).
 
-## Included Extensions (4 Independent KISS Modules)
+Each extension unlocks native capabilities of your existing Pi OAuth logins (**`google-ai-plan`** and **`openai-codex`**) — no Exa/Brave/Tavily API keys, no separate `OPENAI_API_KEY` or `GEMINI_API_KEY`, no browser-cookie scraping, and no bloated dependency trees.
 
-| Extension | Tools / Commands | What It Does | Requires |
+## Design Principles
+
+- **One file, one job**: Every extension lives in a single standalone file under `extensions/` with zero cross-imports and zero third-party runtime dependencies.
+- **Reuses Pi's own OAuth**: Authenticates through `ctx.modelRegistry.getApiKeyAndHeaders()`, so Pi continues to own credential storage and automatic token refresh.
+- **Prompt-cache friendly**: Out-of-band tools (`web_search`, `fetch_url`, `generate_image`, `check_usage`) never mutate your main conversation's system prompt or server-side tool schema, keeping prompt prefixes intact.
+- **`codemode: "only"` ready**: Every tool works both directly and inside Pi's `codemode` sandbox.
+
+## Overview
+
+| Extension | Tools / Commands | Capabilities | Required Pi Login |
 | --- | --- | --- | --- |
-| `extensions/gemini-media.ts` | `read_media` | Native **video (frames + audio)**, **audio**, and **PDF** perception (trusted call-ID binding, `codemode: "only"` safe, SHA-256 verified LRU cache) | `google-ai-plan`, `google` (Gemini 3+), or `google-vertex` |
-| `extensions/native-web.ts` | `web_search`, `fetch_url` | Live web search (Gemini `google_search` + Codex `web_search`) and server-side URL/PDF reading (Gemini `url_context`) | `google-ai-plan` and/or `openai-codex` |
-| `extensions/native-image.ts` | `generate_image` | Native image generation & reference-image editing (PNG/JPEG/WebP, transparent background, exclusive disk write) | `openai-codex` |
-| `extensions/native-usage.ts` | `/usage`, `check_usage` | Live Codex quota (5h/7d remaining %, reset countdown, footer status) + Gemini local 5h/24h/7d usage & 429 tracking | `openai-codex` and/or `google-ai-plan` |
+| [`gemini-media.ts`](#1-gemini-media--native-video-audio--pdf-perception) | `read_media` | Native video (frames + audio track), audio, PDF, and YouTube perception | `google-ai-plan`, `google` (Gemini 3+), or `google-vertex` |
+| [`native-web.ts`](#2-native-web--native-web-search--url-reading) | `web_search`, `fetch_url` | Live web search (Gemini + Codex) and server-side webpage/PDF reading (Gemini `url_context`) | `google-ai-plan` and/or `openai-codex` |
+| [`native-image.ts`](#3-native-image--native-image-generation--editing) | `generate_image` | Text-to-image and reference-image editing with PNG/JPEG/WebP & transparent alpha | `openai-codex` |
+| [`native-usage.ts`](#4-native-usage--unified-subscription-usage-monitor) | `/usage`, `check_usage`, footer status | Live Codex 5h/7d remaining quota & reset countdown + Gemini 5h/24h/7d local usage & 429 tracking | `openai-codex` and/or `google-ai-plan` |
 
 ## Install
 
@@ -19,54 +28,188 @@ Install all 4 extensions in one command:
 pi install git:github.com/xeronsh/pi-native-kit
 ```
 
-### Selective Loading (Optional)
+Try without installing:
 
-Each extension is completely standalone. Disable any module you don't need in `~/.pi/agent/settings.json`:
-
-```json
-{
-  "packages": [
-    {
-      "source": "git:github.com/xeronsh/pi-native-kit",
-      "extensions": ["extensions/*.ts", "!extensions/native-image.ts"]
-    }
-  ]
-}
+```bash
+pi -e git:github.com/xeronsh/pi-native-kit
 ```
 
-## Quick Usage
-
-Sign in inside Pi:
+Sign in to the providers you use inside Pi:
 
 ```text
 /login google-ai-plan
 /login openai-codex
 ```
 
-Then use naturally in chat or commands:
+### Selective Loading
 
-- **Usage**: run `/usage` (zero LLM tokens) or ask *"check my codex and gemini usage"*
-- **Web**: *"search the latest Node.js LTS release"* / *"read https://example.com"*
-- **Media**: *"watch ./demo.mp4 and describe the visuals and speech"* / *"transcribe ./note.m4a"*
-- **Images**: *"generate a minimal 1024x1024 transparent PNG icon of a blue prism"*
+Because each module is independent, you can enable or exclude individual files in `~/.pi/agent/settings.json`:
 
-## Configuration (Optional)
+```json
+{
+  "packages": [
+    {
+      "source": "git:github.com/xeronsh/pi-native-kit",
+      "extensions": [
+        "extensions/*.ts",
+        "!extensions/native-image.ts"
+      ]
+    }
+  ]
+}
+```
 
-| Env Var | Default | Extension | Description |
+---
+
+## Extensions in Detail
+
+### 1. `gemini-media` — Native Video, Audio & PDF Perception
+
+**File:** `extensions/gemini-media.ts` · **Tool:** `read_media`
+
+Pi's built-in `read` tool and message schema only carry `text` and `image` blocks. `gemini-media` lets Gemini models perceive raw video (both visual frames and audio/speech), standalone audio, PDFs, and public YouTube URLs natively — without `ffmpeg`, external STT, or bloating session JSONL files.
+
+#### How it works
+1. `read_media` validates the input, performs a single non-blocking bounded read (`O_RDONLY | O_NONBLOCK`), hashes the bytes (SHA-256), and returns only a short human-readable summary (`~80 bytes`). No base64 blobs or raw local paths are persisted to the transcript.
+2. Each attachment is registered in an **extension-owned trusted map** bound to the originating `toolCallId` (or enclosing `codemode` call via `event.parentToolCallId`). Untrusted tool output cannot spoof a marker to read local files, and `codemode` JSON wrapping or output truncation cannot drop media.
+3. On `before_provider_request`, the extension hydrates native wire blocks under a per-request aggregate base64 budget (prioritizing newest turns) and re-verifies SHA-256 if a cache entry had to be reloaded:
+   - **`google-interactions`** (`google-ai-plan`): native `{ type: "video" | "audio" | "document", mime_type, data | uri }` inside `function_result`.
+   - **`google-generative-ai` / `google-vertex`** (Gemini 3+): native `functionResponse.parts` with `inlineData` / `fileData`.
+4. Switching to a non-Gemini model mid-session leaves only clean text summaries, so replay never fails.
+
+#### Supported formats
+- **Video**: `.mp4`, `.m4v`, `.mov`, `.webm`, `.avi`, `.mpeg`, `.mpg`, `.flv`, `.wmv`, `.3gp`, and public HTTPS YouTube video URLs (`watch?v=`, `youtu.be/`, `shorts/`, `live/`, `embed/`). (`.mkv` is not accepted by Gemini inline APIs.)
+- **Audio**: `.mp3`, `.wav`, `.m4a`, `.aac`, `.ogg`, `.oga`, `.opus`, `.flac`, `.aiff`, `.aif`, `.weba`
+- **Document**: `.pdf`
+
+#### Parameters (`read_media`)
+Provide **exactly one** of `path` or `url`:
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `path` | `string` | Local file path (relative, absolute, `~/`, or `file://`) |
+| `url` | `string` | Public HTTPS YouTube video URL |
+| `resolution` | `"low" \| "medium" \| "high" \| "ultra_high"` | Video resolution hint (`google-interactions` only, video only) |
+| `startOffset` / `endOffset` | `string` | Processing window with `s` suffix, e.g. `"10.5s"` / `"30s"` (`google-interactions` only, video/audio only; full inline file is still uploaded) |
+| `fps` | `number` | Video sampling FPS, `> 0` and `<= 60` (`google-interactions` only, video only) |
+
+#### Examples
+```text
+Watch ./bug-repro.mp4 and explain what happens on screen and what is spoken in the audio.
+Transcribe ./meeting.m4a with timestamps.
+Read ./architecture.pdf and summarize section 4.
+Watch https://www.youtube.com/watch?v=... from 30s to 90s at low resolution.
+```
+
+---
+
+### 2. `native-web` — Native Web Search & URL Reading
+
+**File:** `extensions/native-web.ts` · **Tools:** `web_search`, `fetch_url`
+
+A minimal replacement for multi-engine web plugins. Instead of juggling third-party search APIs, it invokes the provider-native search and URL-fetching capabilities included in your Google AI Plan and OpenAI Codex subscriptions.
+
+#### `web_search`
+- **Backends**:
+  - `gemini`: Google Interactions API with `tools: [{ type: "google_search" }]` (defaults to `gemini-3.5-flash-lite` for speed)
+  - `codex`: OpenAI Codex Responses API with `tools: [{ type: "web_search" }]`
+- **Routing (`provider: "auto"`)**: Matches your active conversation provider first (`openai-codex` → Codex, `google-ai-plan` → Gemini); on any other model (e.g. DeepSeek), prefers Gemini and falls back to Codex.
+- **Batching**: Pass `queries: string[]` to execute up to **5 queries in parallel** and return grouped answers with deduplicated `Sources:` links.
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `query` / `queries` | `string` / `string[]` | Single query or up to 5 parallel queries |
+| `provider` | `"auto" \| "gemini" \| "codex"` | Backend selection (default: `"auto"`) |
+| `model` | `string` | Optional model ID override |
+| `searchContextSize` | `"low" \| "medium" \| "high"` | Search context size hint (Codex only) |
+
+#### `fetch_url`
+- Uses Gemini's server-side `tools: [{ type: "url_context" }]` via `google-ai-plan` to read up to **5 public `http(s)` URLs** (web pages or online PDFs) without local headless browsers or scraping libraries.
+- Rejects non-HTTP(S) schemes, embedded credentials, and localhost/private IP ranges.
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `url` / `urls` | `string` / `string[]` | Single URL or up to 5 public URLs |
+| `prompt` | `string` | Optional extraction or Q&A instruction |
+| `model` | `string` | Optional `google-ai-plan` model ID override |
+
+---
+
+### 3. `native-image` — Native Image Generation & Editing
+
+**File:** `extensions/native-image.ts` · **Tool:** `generate_image`
+
+Generates and edits images directly through your `openai-codex` subscription (`chatgpt.com/backend-api/codex/responses` with `tools: [{ type: "image_generation" }]`) — usable even when your main conversation is running on Gemini or another provider.
+
+#### Highlights
+- **Text-to-image & editing**: Supply up to **4 local reference images** (PNG/JPEG/WebP, ≤10 MiB each) to edit, restyle, or compose.
+- **Native alpha transparency**: Request `background: "transparent"` with `png` or `webp` for clean icons and cutouts.
+- **Safe file output**: Verifies real PNG/JPEG/WebP magic bytes, writes exclusively (`wx`) so existing files are never overwritten, and optionally attaches an inline preview (≤4 MiB) when the active model supports images.
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `prompt` | `string` | Detailed generation or editing prompt (required) |
+| `referenceImages` | `string[]` | Up to 4 local PNG/JPEG/WebP file paths |
+| `outputPath` | `string` | Output file path or directory (defaults to `PI_NATIVE_IMAGE_DIR` or system temp dir) |
+| `format` | `"png" \| "jpeg" \| "webp"` | Output format (default: `"png"`) |
+| `size` | `"auto" \| "1024x1024" \| "1024x1536" \| "1536x1024"` | Output dimensions |
+| `quality` | `"auto" \| "low" \| "medium" \| "high"` | Rendering quality |
+| `background` | `"auto" \| "transparent" \| "opaque"` | Background mode (`"transparent"` requires `png` or `webp`) |
+| `model` | `string` | Optional `openai-codex` routing model override |
+| `inline` | `boolean` | Attach inline preview if ≤4 MiB (default: `true`; set `false` for batch scripts) |
+
+---
+
+### 4. `native-usage` — Unified Subscription Usage Monitor
+
+**File:** `extensions/native-usage.ts` · **Command:** `/usage` · **Tool:** `check_usage`
+
+One-command visibility into both of your Pi subscriptions:
+
+- **OpenAI Codex (`openai-codex`)**: Queries live quota from `https://chatgpt.com/backend-api/wham/usage`, displaying plan type, **5h** and **7d** remaining percentages with progress bars, relative & local reset times, model-specific extra windows, and remaining reset credits. Also renders a compact footer status (`Codex 5h 77% · 7d 82%`, cached 60s, non-blocking).
+- **Google AI Plan / Gemini (`google-ai-plan`)**: Google's `generative-language.peruserquota` OAuth scope does not expose a remote remaining-percentage API. Instead of guessing, `native-usage` scans local Pi session logs (`~/.pi/agent/sessions/`) for accurate **5h / 24h / 7d** request counts and token breakdowns (input, cache read, output, per-model top list) and records any live `HTTP 429` `retry-after` windows via `after_provider_response`.
+
+#### Usage
+- Run `/usage`, `/usage codex`, or `/usage gemini` in Pi (consumes **0 LLM tokens**).
+- Or ask the model naturally (e.g. *"check my codex and gemini usage"*), which calls `check_usage`.
+
+#### Example output
+```text
+## OpenAI Codex (plan: plus)
+- 5h  █████████░░░ 77% left (used 23%) · resets in 2h15m (11/28 02:15)
+- 7d  ██████████░░ 82% left (used 18%) · resets in 6d10h (12/04 10:58)
+- Info: resets available: 3
+
+## Google AI Plan / Gemini (logged in)
+- Remote quota API: unavailable for `peruserquota` OAuth scope (Google does not expose remaining % via API); showing local Pi usage:
+- 5h : 94 reqs · 14.46M total (in 2.93M, cache 11.40M, out 129.7K)
+- 24h: 94 reqs · 14.46M total (in 2.93M, cache 11.40M, out 129.7K)
+- 7d : 94 reqs · 14.46M total (in 2.93M, cache 11.40M, out 129.7K)
+- 7d by model: gemini-4-neon: 94 reqs (14.46M)
+```
+
+---
+
+## Configuration
+
+All extensions work with zero config. Optional environment variables:
+
+| Environment Variable | Default | Module | Description |
 | --- | --- | --- | --- |
-| `PI_GEMINI_MEDIA_MAX_MB` | `20` (cap `64`) | `gemini-media` | Max raw file size per inline attachment (MiB) |
-| `PI_GEMINI_MEDIA_REQUEST_MAX_MB` | `48` / `18` | `gemini-media` | Aggregate base64 media budget per request (MiB) |
+| `PI_GEMINI_MEDIA_MAX_MB` | `20` (hard cap `64`) | `gemini-media` | Max raw file size per inline attachment (MiB) |
+| `PI_GEMINI_MEDIA_REQUEST_MAX_MB` | `48` (Interactions) / `18` (Gemini API & Vertex) | `gemini-media` | Aggregate base64 inline media budget per request (MiB) |
 | `PI_NATIVE_IMAGE_DIR` | `<tmpdir>/pi-native-image` | `native-image` | Default output directory when `outputPath` is omitted |
 
 ## Requirements
 
-- Pi Coding Agent `>=1.6.0` (Node.js `>=22.19.0`)
-- `/login google-ai-plan` and/or `/login openai-codex`
+- Pi Coding Agent `>=1.6.0`
+- Node.js `>=22.19.0`
+- Authenticated via `/login google-ai-plan` and/or `/login openai-codex`
 
-## Notes
+## Caveats
 
-- **Codex usage** calls `chatgpt.com/backend-api/wham/usage` using your Pi `openai-codex` OAuth token.
-- **Gemini usage**: Google's `generative-language.peruserquota` OAuth scope does not expose a remote remaining-quota percentage API, so `native-usage` reports accurate local 5h/24h/7d request & token metrics from `~/.pi/agent/sessions/` plus live 429 rate-limit tracking.
+- `native-usage` queries OpenAI's private `chatgpt.com/backend-api/wham/usage` endpoint for Codex limits; if OpenAI changes that endpoint, Codex usage gracefully reports the error without affecting chat.
+- `gemini-media` keeps attachment registries in memory for the active Pi process; after restarting Pi, earlier turns remain as clean text summaries rather than re-uploading local files from disk.
 
 ## License
 
