@@ -39,6 +39,9 @@ interface CodexUsageResponse {
 }
 
 interface AntigravityPoolQuota {
+	group: string;
+	shortGroup: string;
+	windowLabel: string;
 	label: string;
 	shortLabel: string;
 	remainingPct: number;
@@ -100,7 +103,7 @@ interface CachedJsonlFile {
 
 const CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 const ANTIGRAVITY_API_BASE = "https://daily-cloudcode-pa.googleapis.com";
-const ANTIGRAVITY_UA = "antigravity";
+const ANTIGRAVITY_UA = "antigravity/hub/2.25.0 linux/amd64";
 const REQUEST_TIMEOUT_MS = 15_000;
 const REPORT_DEADLINE_MS = 20_000;
 const STATUS_CACHE_MS = 60_000;
@@ -470,7 +473,7 @@ function formatGeminiSection(
 			const resetAt = pool.resetAtMs ? formatResetAt(Math.floor(pool.resetAtMs / 1000)) : "";
 			const resetStr = resetSec !== undefined ? ` · resets in ${formatDuration(resetSec)}${resetAt ? ` (${resetAt})` : ""}` : "";
 			lines.push(
-				`- ${pool.label.padEnd(6)} ${formatProgressBar(pool.remainingPct)} ${leftRounded}% left (used ${usedRounded}%)${resetStr}`,
+				`- ${pool.label.padEnd(10)} ${formatProgressBar(pool.remainingPct)} ${leftRounded}% left (used ${usedRounded}%)${resetStr}`,
 			);
 		}
 	} else if (agyRes && !agyRes.ok) {
@@ -527,11 +530,17 @@ function buildCompactStatus(
 		if (s && typeof s.used_percent === "number") {
 			parts.push(`${formatWindowLabel(s.limit_window_seconds)} ${Math.max(0, 100 - s.used_percent)}%`);
 		}
-		if (parts.length > 0) segments.push(`Codex ${parts.join(" · ")}`);
+		if (parts.length > 0) segments.push(`Codex ${parts.join("·")}`);
 	}
 
 	if (agy && agy.pools.length > 0) {
-		const parts = agy.pools.map((p) => `${p.shortLabel} ${Math.round(p.remainingPct)}%`);
+		const grouped = new Map<string, string[]>();
+		for (const p of agy.pools) {
+			const list = grouped.get(p.shortGroup) ?? [];
+			list.push(p.windowLabel ? `${p.windowLabel} ${Math.round(p.remainingPct)}%` : `${Math.round(p.remainingPct)}%`);
+			grouped.set(p.shortGroup, list);
+		}
+		const parts = [...grouped.entries()].map(([g, wins]) => `${g} ${wins.join("·")}`);
 		segments.push(`AGY ${parts.join(" · ")}`);
 	}
 
@@ -739,59 +748,133 @@ export default function (pi: ExtensionAPI) {
 							return { ok: false, error: "Request cancelled or timed out." };
 						}
 
-						const modelsRes = await fetch(`${ANTIGRAVITY_API_BASE}/v1internal:fetchAvailableModels`, {
+						let pools: AntigravityPoolQuota[] = [];
+						let authRejectedStatus: number | null = null;
+
+						// Primary: retrieveUserQuotaSummary returns both 5h and Weekly buckets for Gemini & Claude/GPT.
+						const summaryRes = await fetch(`${ANTIGRAVITY_API_BASE}/v1internal:retrieveUserQuotaSummary`, {
 							method: "POST",
 							headers,
 							body: JSON.stringify(project ? { project } : {}),
 							signal: sharedSignal,
 						});
-						if (modelsRes.status === 401 || modelsRes.status === 403) {
-							await modelsRes.body?.cancel().catch(() => {});
-							lastError = `Antigravity token (${cand.source}) expired or unauthorized (HTTP ${modelsRes.status}).`;
-							continue;
-						}
-						if (!modelsRes.ok) {
-							lastError = await formatSafeHttpError(modelsRes);
-							continue;
-						}
+						if (summaryRes.status === 401 || summaryRes.status === 403) {
+							await summaryRes.body?.cancel().catch(() => {});
+							authRejectedStatus = summaryRes.status;
+						} else if (summaryRes.ok) {
+							const summaryText = await readBoundedHttpText(summaryRes, MAX_HTTP_BODY_BYTES);
+							const summary = JSON.parse(summaryText) as {
+								groups?: Array<{
+									displayName?: string;
+									buckets?: Array<{
+										bucketId?: string;
+										window?: string;
+										remainingFraction?: number;
+										resetTime?: string;
+									}>;
+								}>;
+							};
+							const parsedPools: Array<AntigravityPoolQuota & { sortKey: number }> = [];
+							for (const g of summary.groups ?? []) {
+								const gName = (g.displayName ?? "").toLowerCase();
+								const isGemini = gName.includes("gemini");
+								const isClaude = gName.includes("claude") || gName.includes("gpt") || gName.includes("3p");
+								const group = isGemini ? "Gemini" : isClaude ? "Claude" : (g.displayName || "Other");
+								const shortGroup = isGemini ? "Gem" : isClaude ? "Cl" : "Oth";
+								const groupRank = isGemini ? 0 : isClaude ? 10 : 20;
 
-						const payloadText = await readBoundedHttpText(modelsRes, MAX_HTTP_BODY_BYTES);
-						const payload = JSON.parse(payloadText) as {
-							models?: Record<string, { quotaInfo?: { remainingFraction?: number; resetTime?: string } }>;
-						};
-						const poolMap = new Map<string, AntigravityPoolQuota>();
-
-						for (const [modelId, info] of Object.entries(payload.models ?? {})) {
-							const q = info?.quotaInfo;
-							if (!q || typeof q.remainingFraction !== "number" || !q.resetTime) continue;
-							const bucket = classifyAntigravityPool(modelId);
-							if (!bucket) continue;
-
-							const pct = Math.max(0, Math.min(100, q.remainingFraction * 100));
-							const resetMs = Date.parse(q.resetTime);
-							const validReset = Number.isFinite(resetMs) ? resetMs : undefined;
-							const existing = poolMap.get(bucket.key);
-							if (!existing) {
-								poolMap.set(bucket.key, {
-									label: bucket.label,
-									shortLabel: bucket.shortLabel,
-									remainingPct: pct,
-									resetAtMs: validReset,
-									modelCount: 1,
-								});
-							} else {
-								existing.modelCount += 1;
-								if (pct < existing.remainingPct) {
-									existing.remainingPct = pct;
-									existing.resetAtMs = validReset;
+								for (const b of g.buckets ?? []) {
+									if (typeof b.remainingFraction !== "number") continue;
+									const rawWin = (b.window ?? b.bucketId ?? "").toLowerCase();
+									const is5h = rawWin.includes("5h");
+									const isWeekly = rawWin.includes("week") || rawWin.includes("7d");
+									const windowLabel = is5h ? "5h" : isWeekly ? "7d" : (b.window ?? "");
+									const winRank = is5h ? 0 : isWeekly ? 1 : 2;
+									const pct = Math.max(0, Math.min(100, b.remainingFraction * 100));
+									const resetMs = b.resetTime ? Date.parse(b.resetTime) : NaN;
+									parsedPools.push({
+										group,
+										shortGroup,
+										windowLabel,
+										label: windowLabel ? `${group} ${windowLabel}` : group,
+										shortLabel: windowLabel ? `${shortGroup} ${windowLabel}` : shortGroup,
+										remainingPct: pct,
+										resetAtMs: Number.isFinite(resetMs) ? resetMs : undefined,
+										modelCount: 1,
+										sortKey: groupRank + winRank,
+									});
 								}
 							}
+							parsedPools.sort((a, b) => a.sortKey - b.sortKey);
+							pools = parsedPools.map(({ sortKey: _s, ...rest }) => rest);
+						} else {
+							await summaryRes.body?.cancel().catch(() => {});
 						}
 
-						const order = ["gemini", "claude", "other"];
-						const pools = order
-							.map((k) => poolMap.get(k))
-							.filter((p): p is AntigravityPoolQuota => Boolean(p));
+						if (authRejectedStatus !== null) {
+							lastError = `Antigravity token (${cand.source}) expired or unauthorized (HTTP ${authRejectedStatus}).`;
+							continue;
+						}
+
+						// Fallback: fetchAvailableModels (5h windows only) if quota summary returned empty.
+						if (pools.length === 0) {
+							const modelsRes = await fetch(`${ANTIGRAVITY_API_BASE}/v1internal:fetchAvailableModels`, {
+								method: "POST",
+								headers,
+								body: JSON.stringify(project ? { project } : {}),
+								signal: sharedSignal,
+							});
+							if (modelsRes.status === 401 || modelsRes.status === 403) {
+								await modelsRes.body?.cancel().catch(() => {});
+								lastError = `Antigravity token (${cand.source}) expired or unauthorized (HTTP ${modelsRes.status}).`;
+								continue;
+							}
+							if (!modelsRes.ok) {
+								lastError = await formatSafeHttpError(modelsRes);
+								continue;
+							}
+
+							const payloadText = await readBoundedHttpText(modelsRes, MAX_HTTP_BODY_BYTES);
+							const payload = JSON.parse(payloadText) as {
+								models?: Record<string, { quotaInfo?: { remainingFraction?: number; resetTime?: string } }>;
+							};
+							const poolMap = new Map<string, AntigravityPoolQuota>();
+
+							for (const [modelId, info] of Object.entries(payload.models ?? {})) {
+								const q = info?.quotaInfo;
+								if (!q || typeof q.remainingFraction !== "number" || !q.resetTime) continue;
+								const bucket = classifyAntigravityPool(modelId);
+								if (!bucket) continue;
+
+								const pct = Math.max(0, Math.min(100, q.remainingFraction * 100));
+								const resetMs = Date.parse(q.resetTime);
+								const validReset = Number.isFinite(resetMs) ? resetMs : undefined;
+								const existing = poolMap.get(bucket.key);
+								if (!existing) {
+									poolMap.set(bucket.key, {
+										group: bucket.label,
+										shortGroup: bucket.shortLabel,
+										windowLabel: "5h",
+										label: `${bucket.label} 5h`,
+										shortLabel: `${bucket.shortLabel} 5h`,
+										remainingPct: pct,
+										resetAtMs: validReset,
+										modelCount: 1,
+									});
+								} else {
+									existing.modelCount += 1;
+									if (pct < existing.remainingPct) {
+										existing.remainingPct = pct;
+										existing.resetAtMs = validReset;
+									}
+								}
+							}
+
+							const order = ["gemini", "claude", "other"];
+							pools = order
+								.map((k) => poolMap.get(k))
+								.filter((p): p is AntigravityPoolQuota => Boolean(p));
+						}
 
 						const data: AntigravityUsageData = { tier, source: cand.source, pools };
 						const rank = tierRank(tier);

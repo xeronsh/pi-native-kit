@@ -169,7 +169,7 @@ One-command visibility into Codex, Antigravity / Google AI Ultra, and current se
 - **Session Cache**: Aggregates prompt cache reuse across the entire active session branch (`cacheRead / (input + cacheRead + cacheWrite)`, turn count, and `cache_warm` count) and updates live on every assistant turn.
 - **OpenAI Codex (`openai-codex`)**: Queries live quota from `https://chatgpt.com/backend-api/wham/usage`, displaying plan type, **5h** and **7d** remaining percentages with progress bars, reset countdowns, and reset credits.
 - **Antigravity / Google AI Ultra**: Automatically discovers the freshest local Antigravity OAuth token (T3 Code `antigravity-acp`, `~/.gemini/antigravity-cli`, `~/.gemini/jetski-standalone-oauth-token`, or `PI_ANTIGRAVITY_TOKEN_FILE`) and queries live Gemini & Claude quota pools from `daily-cloudcode-pa.googleapis.com`, alongside local Pi `google-ai-plan` 5h/24h/7d usage & cache hit rates.
-- **Compact Footer Status**: Displays `Codex 5h 77% · 7d 82% | AGY Gem 92% · Cl 100% | Cache 95.4%` in the footer (60s quota cache, instant per-turn session cache refresh).
+- **Compact Footer Status**: Displays `Codex 5h 72%·7d 81% | AGY Gem 5h 91%·7d 84% · Cl 5h 100%·7d 100% | Cache 79.2%` in the footer (60s quota cache, instant per-turn session cache refresh).
 
 #### Usage
 - Run `/usage`, `/usage codex`, `/usage gemini`, or `/usage agy` in Pi (consumes **0 LLM tokens**).
@@ -186,8 +186,10 @@ One-command visibility into Codex, Antigravity / Google AI Ultra, and current se
 - Info: resets available: 3
 
 ## Antigravity / Google AI Plan (Google AI Ultra)
-- Gemini ███████████░ 92% left (used 8%) · resets in 1h32m (11/28 02:03)
-- Claude ████████████ 100% left (used 0%) · resets in 5h01m (11/28 05:34)
+- Gemini 5h  ███████████░ 91% left (used 9%) · resets in 1h4m (11/28 02:03)
+- Gemini 7d  ██████████░░ 84% left (used 16%) · resets in 5d14h (12/03 15:03)
+- Claude 5h  ████████████ 100% left (used 0%)
+- Claude 7d  ████████████ 100% left (used 0%)
 - Pi 5h : 142 reqs · 19.86M total (in 3.85M, cache 15.83M, out 176.9K · cache 80.4%)
 ```
 
