@@ -16,9 +16,9 @@ Each extension unlocks native capabilities of your existing Pi OAuth logins (**`
 | Extension | Tools / Commands | Capabilities | Required Pi Login |
 | --- | --- | --- | --- |
 | [`gemini-media.ts`](#1-gemini-media--native-video-audio--pdf-perception) | `read_media` | Native video (frames + audio track), audio, PDF, and YouTube perception | `google-ai-plan`, `google` (Gemini 3+), or `google-vertex` |
-| [`native-web.ts`](#2-native-web--native-web-search--url-reading) | `web_search`, `fetch_url` | Live web search (Gemini + Codex) and server-side webpage/PDF reading (Gemini `url_context`) | `google-ai-plan` and/or `openai-codex` |
+| [`native-web.ts`](#2-native-web--native-web-search--url-reading) | `web_search`, `fetch_url` | Live web search (Codex-first + Gemini) and server-side webpage/PDF reading (Gemini `url_context`) | `openai-codex` and/or `google-ai-plan` |
 | [`native-image.ts`](#3-native-image--native-image-generation--editing) | `generate_image` | Text-to-image and reference-image editing with PNG/JPEG/WebP & transparent alpha | `openai-codex` |
-| [`native-usage.ts`](#4-native-usage--unified-subscription-usage-monitor) | `/usage`, `check_usage`, footer status | Live Codex 5h/7d remaining quota & reset countdown + Gemini 5h/24h/7d local usage & 429 tracking | `openai-codex` and/or `google-ai-plan` |
+| [`native-usage.ts`](#4-native-usage--unified-subscription-usage-monitor) | `/usage`, `check_usage`, footer status | Live Codex 5h/7d + Antigravity 5h/7d quota, session cache hit rate, and local Gemini 5h/24h/7d usage | `openai-codex` and/or `google-ai-plan` |
 
 ## Install
 
@@ -206,6 +206,9 @@ All extensions work with zero config. Optional environment variables:
 | `PI_NATIVE_WEB_PROVIDER` | `auto` (Codex first) | `native-web` | Default search backend (`codex` \| `gemini` \| `auto`) |
 | `PI_NATIVE_IMAGE_DIR` | `~/.pi/agent/cache/native-image` | `native-image` | Default private output directory when `outputPath` is omitted |
 | `PI_ANTIGRAVITY_TOKEN_FILE` | auto-discovered | `native-usage` | Optional path to an Antigravity OAuth token JSON file |
+| `PI_ANTIGRAVITY_EMAIL` | auto (Ultra first) | `native-usage` | Pin a specific local Antigravity account email when multiple exist |
+| `PI_GEMINI_MEDIA_ALLOW_SYMLINKS` | `0` (disallowed) | `gemini-media` | Set to `1` to allow symlink media paths |
+| `PI_NATIVE_IMAGE_ALLOW_SYMLINKS` | `0` (disallowed) | `native-image` | Set to `1` to allow symlink reference image paths |
 
 ## Requirements
 
