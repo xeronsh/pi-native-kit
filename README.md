@@ -18,7 +18,7 @@ Each extension unlocks native capabilities of your existing Pi OAuth logins (**`
 | [`gemini-media.ts`](#1-gemini-media--native-video-audio--pdf-perception) | `read_media` | Native video (frames + audio track), audio, PDF, and YouTube perception | `google-ai-plan`, `google` (Gemini 3+), or `google-vertex` |
 | [`native-web.ts`](#2-native-web--native-web-search--url-reading) | `web_search`, `fetch_url` | Live web search (Codex-first + Gemini) and server-side webpage/PDF reading (Gemini `url_context`) | `openai-codex` and/or `google-ai-plan` |
 | [`native-image.ts`](#3-native-image--native-image-generation--editing) | `generate_image` | Text-to-image and reference-image editing with PNG/JPEG/WebP & transparent alpha | `openai-codex` |
-| [`native-usage.ts`](#4-native-usage--unified-subscription-usage-monitor) | `/usage`, `check_usage`, footer status | Live Codex 5h/7d + Antigravity 5h/7d quota, session cache hit rate, and local Gemini 5h/24h/7d usage | `openai-codex` and/or `google-ai-plan` |
+| [`native-usage.ts`](#4-native-usage--codex-usage--session-cache-monitor) | `/usage`, `check_usage`, footer status | Live Codex 5h/7d quota and session prompt cache hit rate | `openai-codex` |
 | [`native-compact.ts`](#5-native-compact--fast-compaction-model-routing) | `session_before_compact` hook | Routes auto & `/compact` summarization to `google-ai-plan/gemini-4-hydrogen` (`high`) using Pi's native `compact()` engine | `google-ai-plan` |
 
 ## Install
@@ -161,19 +161,18 @@ Generates and edits images directly through your `openai-codex` subscription (`c
 
 ---
 
-### 4. `native-usage` — Unified Subscription Usage Monitor
+### 4. `native-usage` — Codex Usage & Session Cache Monitor
 
 **File:** `extensions/native-usage.ts` · **Command:** `/usage` · **Tool:** `check_usage`
 
-One-command visibility into Codex, Antigravity / Google AI Ultra, and current session cache efficiency:
+One-command visibility into OpenAI Codex quota and current session cache efficiency:
 
 - **Session Cache**: Aggregates prompt cache reuse across the entire active session branch (`cacheRead / (input + cacheRead + cacheWrite)`, turn count, and `cache_warm` count) and updates live on every assistant turn.
 - **OpenAI Codex (`openai-codex`)**: Queries live quota from `https://chatgpt.com/backend-api/wham/usage`, displaying plan type, **5h** and **7d** remaining percentages with progress bars, reset countdowns, and reset credits.
-- **Antigravity / Google AI Ultra**: Reads your native `agy` OS keyring token (`secret-tool` on Linux / Keychain on macOS, with automatic zero-quota refresh via `agy models` on expiry — no T3 Code dependency) or local token files (`PI_ANTIGRAVITY_TOKEN_FILE`, `~/.gemini/antigravity-cli`, T3 Code fallback), and queries live Gemini & Claude 5h + Weekly quota pools from `daily-cloudcode-pa.googleapis.com`.
-- **Compact Footer Status**: Displays `Codex 5h 72%·7d 81% | AGY Gem 5h 91%·7d 84% · Cl 5h 100%·7d 100% | Cache 79.2%` in the footer (60s quota cache, instant per-turn session cache refresh).
+- **Compact Footer Status**: Displays `Codex 5h 72%·7d 81% | Cache 79.2%` in the footer (60s quota cache, instant per-turn session cache refresh).
 
 #### Usage
-- Run `/usage`, `/usage codex`, `/usage gemini`, or `/usage agy` in Pi (consumes **0 LLM tokens**).
+- Run `/usage` in Pi (consumes **0 LLM tokens**).
 - Or ask the model naturally (e.g. *"check my usage"*), which calls `check_usage`.
 
 #### Example output
@@ -185,13 +184,6 @@ One-command visibility into Codex, Antigravity / Google AI Ultra, and current se
 - 5h  █████████░░░ 77% left (used 23%) · resets in 1h48m (11/28 02:15)
 - 7d  ██████████░░ 82% left (used 18%) · resets in 6d10h (12/04 10:58)
 - Info: resets available: 3
-
-## Antigravity / Google AI Plan (Google AI Ultra)
-- Gemini 5h  ███████████░ 91% left (used 9%) · resets in 1h4m (11/28 02:03)
-- Gemini 7d  ██████████░░ 84% left (used 16%) · resets in 5d14h (12/03 15:03)
-- Claude 5h  ████████████ 100% left (used 0%)
-- Claude 7d  ████████████ 100% left (used 0%)
-- Pi 5h : 142 reqs · 19.86M total (in 3.85M, cache 15.83M, out 176.9K · cache 80.4%)
 ```
 
 ---
@@ -214,8 +206,6 @@ All extensions work with zero config. Optional environment variables:
 | `PI_GEMINI_MEDIA_REQUEST_MAX_MB` | `48` (Interactions) / `18` (Gemini API & Vertex) | `gemini-media` | Aggregate base64 inline media budget per request (MiB) |
 | `PI_NATIVE_WEB_PROVIDER` | `auto` (Codex first) | `native-web` | Default search backend (`codex` \| `gemini` \| `auto`) |
 | `PI_NATIVE_IMAGE_DIR` | `~/.pi/agent/cache/native-image` | `native-image` | Default private output directory when `outputPath` is omitted |
-| `PI_ANTIGRAVITY_TOKEN_FILE` | auto-discovered | `native-usage` | Optional path to an Antigravity OAuth token JSON file |
-| `PI_ANTIGRAVITY_EMAIL` | auto (Ultra first) | `native-usage` | Pin a specific local Antigravity account email when multiple exist |
 | `PI_GEMINI_MEDIA_ALLOW_SYMLINKS` | `0` (disallowed) | `gemini-media` | Set to `1` to allow symlink media paths |
 | `PI_NATIVE_IMAGE_ALLOW_SYMLINKS` | `0` (disallowed) | `native-image` | Set to `1` to allow symlink reference image paths |
 | `PI_NATIVE_COMPACT_MODEL` | `google-ai-plan/gemini-4-hydrogen` | `native-compact` | Compaction model (`provider/modelId`, or `off` to disable) |
